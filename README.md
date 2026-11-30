@@ -1,6 +1,11 @@
-# CGV 용산아이파크몰 IMAX 예매 오픈 알리미
+# CGV 서울 IMAX 예매 오픈 알리미
 
-GitHub Actions가 5분마다 CGV 공개 시간표를 조회해서, 용산아이파크몰 IMAX관에 새 회차가 열리면 텔레그램으로 알려줍니다. 조회만 하고 예매는 하지 않습니다.
+**텔레그램 봇: [@yongambotonlymebot](https://t.me/yongambotonlymebot)** → 링크를 열고 `/start`
+
+서울 CGV IMAX관 5곳(용산아이파크몰·영등포타임스퀘어·왕십리·압구정·천호)의 예매 오픈을 매분 확인해서 텔레그램으로 알려줍니다. 극장과 영화를 골라서 받을 수 있고, 처음 IMAX 예매가 열린 영화는 영화 선택과 상관없이 알려줍니다. 조회만 하고 예매는 하지 않습니다. 비공식 개인 프로젝트이며 CGV와 관련이 없습니다.
+
+- 지금 운영: AWS Lambda(서울 리전) + EventBridge 1분 스케줄 → `lambda/lambda_function.py` (아래 "AWS Lambda" 부분 참고)
+- 아래 "설정"은 처음 만들었던 GitHub Actions 버전(용산만, `cgv_open_alert.py`) 설명이에요. 해외 IP 차단 때문에 지금은 꺼 둔 상태예요.
 
 ## 설정
 
