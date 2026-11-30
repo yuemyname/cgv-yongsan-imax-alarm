@@ -58,8 +58,9 @@ BOOKING_URL = "https://cgv.co.kr/cnm/movieBook/cinema"
 
 
 def book_url(site_no, ymd=None, mov=None):
-    """예매 페이지를 그 극장/날짜/영화로 바로 여는 주소 (cinema?siteNo=&scnYmd=&movNo=)"""
-    q = {"siteNo": site_no}
+    """예매 페이지를 그 극장/날짜/영화로 바로 여는 주소 (cinema?siteNo=&siteNm=&scnYmd=&movNo=)
+    siteNm 이 있어야 극장 버튼이 선택된 상태로 열림"""
+    q = {"siteNo": site_no, "siteNm": SEOUL_IMAX.get(site_no, "")}
     if ymd:
         q["scnYmd"] = ymd
     if mov:
