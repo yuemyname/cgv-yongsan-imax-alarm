@@ -69,3 +69,4 @@ GitHub Actions 워크플로는 비활성화되어 있습니다.
 - 로그 요약: CloudShell에서 `tools/cgvstats.sh` 내용을 `~/.cgvstats.sh`로 저장하고 `source ~/.cgvstats.sh` → `cgvstats 1d` (실행/실패/알림/API 오류/시간대별 요약)
 - `SCAN_SECOND` (선택): 매분 이 초에 조회 시작 (예: `0` → 매분 00초). AWS 스케줄은 초 단위를 못 맞춰서, 호출된 뒤 그 초까지 기다렸다가 조회함 (호출당 최대 약 60초 대기, 그만큼 Lambda 실행 시간 증가)
 - `PRIORITY_MOVIES` (선택): 우선 감시 영화 `movNo:이름` 쉼표 구분 (예: `30001943:어벤져스 둠스데이,30001790:듄-파트 3`). 매 조회마다 극장별로 이 영화의 IMAX 날짜(`searchSiteScnscYmdListByMov`, `attrCd=04`)를 확인해서, 새 날짜가 생기면 빠른 조회에서도 그 날짜를 바로 상세 조회 → 이미 다른 IMAX가 있는 날에 열려도 1~2분 안에 알림. 영화·극장당 매분 1번 호출 추가
+- `ALL_FORMAT_MOVIES` (선택): IMAX 없이 일반관으로도 알릴 영화 movNo 쉼표 구분 (예: `30001943`). 이 영화는 2D·4DX 등 모든 상영관의 새 회차를 알리고(메시지에 `[2D]`처럼 형식 표시), 우선 감시도 IMAX 필터 없이 전체 상영 날짜로 확인

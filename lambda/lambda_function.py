@@ -71,6 +71,9 @@ for _item in os.getenv("PRIORITY_MOVIES", "").split(","):
     _no, _, _nm = _item.strip().partition(":")
     if _no.strip().isdigit():
         PRIORITY_MOVIES[_no.strip()] = _nm.strip() or _no.strip()
+# 모든 상영관을 알릴 영화 (IMAX 없이 일반관으로만 상영하는 영화 등): "movNo,movNo"
+# 이 영화는 IMAX가 아니어도 모든 회차를 알리고, 우선 감시도 IMAX 필터 없이 전체 상영 날짜로 확인함
+ALL_FORMAT_MOVIES = {x.strip() for x in os.getenv("ALL_FORMAT_MOVIES", "").split(",") if x.strip().isdigit()}
 # 조회를 매분 이 초에 맞춰 시작 (예: 0 -> 매분 00초). 비우면 호출되자마자 조회.
 # AWS 스케줄은 초를 지정할 수 없어서, 호출된 뒤 그 초까지 기다렸다가 조회함 (최대 약 1분 대기)
 _scan_sec = os.getenv("SCAN_SECOND", "").strip()
@@ -513,11 +516,22 @@ def get_json(path, **params):
     return body.get("data") or []
 
 
-def is_target(s, movie_kw):
+def is_imax(s):
     hall = " ".join(str(s.get(k) or "") for k in
                     ("scnsNm", "expoScnsNm", "tcscnsGradNm", "movkndDsplNm")).lower()
+    return "imax" in hall or "아이맥스" in hall
+
+
+def is_target(s, movie_kw):
+    """알릴 회차: IMAX 회차 + ALL_FORMAT_MOVIES 영화의 모든 회차"""
     movie = " ".join(str(s.get(k) or "") for k in ("movNm", "prodNm", "expoProdNm")).lower()
-    return ("imax" in hall or "아이맥스" in hall) and (not movie_kw or movie_kw.lower() in movie)
+    return ((is_imax(s) or str(s.get("movNo") or "") in ALL_FORMAT_MOVIES)
+            and (not movie_kw or movie_kw.lower() in movie))
+
+
+def hall_label(s):
+    """일반관 회차 표시용: 2D / 4DX / SCREENX 등"""
+    return str(s.get("movkndDsplNm") or s.get("scnsNm") or "일반").strip()
 
 
 def show_key(site_no, s):
@@ -534,8 +548,11 @@ def priority_dates(site_no, today):
     for mov in PRIORITY_MOVIES:
         time.sleep(REQUEST_GAP_SEC)
         try:
-            rows = get_json("searchSiteScnscYmdListByMov", siteNo=site_no, movNo=mov,
-                            div="CUST_EXPO_MOVTYP_CD", attrCd="04")
+            if mov in ALL_FORMAT_MOVIES:  # 모든 상영관: 형식 필터 없이 상영 날짜 전체
+                rows = get_json("searchSiteScnscYmdListByMov", siteNo=site_no, movNo=mov)
+            else:
+                rows = get_json("searchSiteScnscYmdListByMov", siteNo=site_no, movNo=mov,
+                                div="CUST_EXPO_MOVTYP_CD", attrCd="04")
             now[mov] = {r["scnYmd"] for r in rows if r.get("scnYmd", "") >= today}
         except Exception as e:  # 우선 감시가 실패해도 극장 조회는 계속
             errs.append(e)
@@ -545,7 +562,7 @@ def priority_dates(site_no, today):
 def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None):
     """skip_dates 에 있는 날짜는 건너뜀. 단 우선 감시 영화의 새 IMAX 날짜는 항상 조회.
     (찾은 회차, 확인한 날짜, IMAX가 있는 날짜, 우선 영화 IMAX 날짜, 우선 영화 새 날짜, 우선 감시 오류) 반환"""
-    found, imax_dates = {}, set()
+    found, imax_dates, real_imax = {}, set(), set()  # imax_dates: 알릴 회차가 있는 날짜 (빠른 조회 건너뛰기용)
     dates = [d["scnYmd"] for d in get_json("searchSiteScnscYmdListBySite", siteNo=site_no)
              if d["scnYmd"] >= today]
     prio_now, prio_errs = priority_dates(site_no, today)
@@ -564,7 +581,9 @@ def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None):
             if is_target(s, movie_kw):
                 found[show_key(site_no, s)] = s
                 imax_dates.add(ymd)
-    return found, set(dates), imax_dates, prio_now, prio_new, prio_errs
+                if is_imax(s):
+                    real_imax.add(ymd)
+    return found, set(dates), imax_dates, prio_now, prio_new, prio_errs, real_imax
 
 
 def load_state():
@@ -620,7 +639,7 @@ def build_alert(shows, firsts=()):
     grouped = {}
     for site_no, s in sorted(shows, key=lambda x: (list(SEOUL_IMAX).index(x[0]), x[1]["scnYmd"],
                                                    str(x[1].get("scnsrtTm")))):
-        name = mov_name(s)
+        name = mov_name(s) if is_imax(s) else f"{mov_name(s)} [{hall_label(s)}]"
         grouped.setdefault(site_no, {}).setdefault(s["scnYmd"], {}).setdefault(
             name, []).append(fmt_time(s.get("scnsrtTm")))
     lines = []
@@ -630,8 +649,10 @@ def build_alert(shows, firsts=()):
             for mv, times in movies.items():
                 lines.append(f"• {fmt_date(ymd)} {mv}: {', '.join(times)}")
     names = ", ".join(SEOUL_IMAX[n] for n in grouped)
-    return (f"{ICON_OPEN} IMAX 예매 오픈! {names} 새 회차 {len(shows)}개\n"
-            + "\n".join(lines[:50]) + f"\n{BOOKING_URL}\n\n변경: /settings (극장), /movies (영화)")
+    kind = "IMAX 예매 오픈!" if all(is_imax(s) for _, s in shows) else "예매 오픈!"
+    more = f"\n… 외 {len(lines) - 50}줄은 예매 페이지에서 확인" if len(lines) > 50 else ""
+    return (f"{ICON_OPEN} {kind} {names} 새 회차 {len(shows)}개\n"
+            + "\n".join(lines[:50]) + more + f"\n{BOOKING_URL}\n\n변경: /settings (극장), /movies (영화)")
 
 
 def build_date_alert(by_site, footer=True):
@@ -765,7 +786,7 @@ def _run_scan():
     new_dates = {}  # 극장 -> {새 예매 날짜: IMAX 회차 있음 여부}
     for no in needed:
         try:
-            f, open_dates, imax_dates, prio_now, prio_new, prio_errs = futures[no].result()
+            f, open_dates, imax_dates, prio_now, prio_new, prio_errs, real_imax = futures[no].result()
             found.update(f)
             for mov, ds in prio_new.items():
                 prio_hits += len(ds)
@@ -780,7 +801,7 @@ def _run_scan():
             if prev_dates is not None and no in st["tracked"]:
                 added = open_dates - prev_dates
                 if added:
-                    new_dates[no] = {d: d in imax_dates for d in added}
+                    new_dates[no] = {d: d in real_imax for d in added}
             st["open_dates"][no] = (prev_dates or set()) | open_dates
             prev = st["imax_dates"].get(no, set())
             st["imax_dates"][no] = (imax_dates if not skips[no] else (prev & open_dates) | imax_dates)
