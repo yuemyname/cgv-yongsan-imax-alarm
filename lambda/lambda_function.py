@@ -78,7 +78,6 @@ OFF = "⬜"
 ICON_OPEN = "\U0001F3AC"
 ICON_TEST = "\U0001F514"
 ICON_WARN = "⚠️"
-ICON_NEW = "\U0001F195"
 ICON_DATE = "\U0001F4C5"
 
 s3 = boto3.client("s3")
@@ -579,11 +578,12 @@ def save_state(st):
 
 
 def build_alert(shows, firsts=()):
-    """shows: [(극장, 회차)], firsts: 이번에 처음 IMAX 예매가 열린 (극장, movNo)"""
+    """searchMovScnInfo 로 잡은 새 IMAX 회차 알림 (처음 열린 영화도 같은 형식).
+    firsts 는 받는 사람 판단과 ➕ 버튼에만 쓰고 메시지에는 따로 표시하지 않음"""
     grouped = {}
     for site_no, s in sorted(shows, key=lambda x: (list(SEOUL_IMAX).index(x[0]), x[1]["scnYmd"],
                                                    str(x[1].get("scnsrtTm")))):
-        name = mov_name(s) + (f" {ICON_NEW}" if (site_no, mov_no(s)) in firsts else "")
+        name = mov_name(s)
         grouped.setdefault(site_no, {}).setdefault(s["scnYmd"], {}).setdefault(
             name, []).append(fmt_time(s.get("scnsrtTm")))
     lines = []
@@ -593,9 +593,7 @@ def build_alert(shows, firsts=()):
             for mv, times in movies.items():
                 lines.append(f"• {fmt_date(ymd)} {mv}: {', '.join(times)}")
     names = ", ".join(SEOUL_IMAX[n] for n in grouped)
-    first_names = sorted({mov_name(s) for site_no, s in shows if (site_no, mov_no(s)) in firsts})
-    head = (f"{ICON_NEW} 새 영화 IMAX 예매 첫 오픈! {', '.join(first_names)}\n" if first_names else "")
-    return (head + f"{ICON_OPEN} IMAX 예매 오픈! {names} 새 회차 {len(shows)}개\n"
+    return (f"{ICON_OPEN} IMAX 예매 오픈! {names} 새 회차 {len(shows)}개\n"
             + "\n".join(lines[:50]) + f"\n{BOOKING_URL}\n\n변경: /settings (극장), /movies (영화)")
 
 
