@@ -61,3 +61,4 @@ GitHub Actions 워크플로는 비활성화되어 있습니다.
 - 로그: CloudWatch → 로그 그룹 `/aws/lambda/cgv-test` → "모든 로그 스트림 검색"에 `"API 오류"`
 - CloudShell(콘솔 오른쪽 위 `>_`)에서:
   `aws logs filter-log-events --log-group-name /aws/lambda/cgv-test --filter-pattern '"API 오류"' --start-time $(( ($(date +%s)-86400)*1000 )) --query 'events[*].message' --output text`
+- 로그 요약: CloudShell에서 `tools/cgvstats.sh` 내용을 `~/.cgvstats.sh`로 저장하고 `source ~/.cgvstats.sh` → `cgvstats 1d` (실행/실패/알림/API 오류/시간대별 요약)
