@@ -31,6 +31,8 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
+import html
+import re
 import json
 import os
 import time
@@ -53,6 +55,20 @@ SEOUL_IMAX = {
 CO_CD = "A420"
 BASE = "https://cgv.co.kr/api/v1/booking"
 BOOKING_URL = "https://cgv.co.kr/cnm/movieBook/cinema"
+
+
+def book_url(site_no, ymd=None, mov=None):
+    """예매 페이지를 그 극장/날짜/영화로 바로 여는 주소 (cinema?siteNo=&scnYmd=&movNo=)"""
+    q = {"siteNo": site_no}
+    if ymd:
+        q["scnYmd"] = ymd
+    if mov:
+        q["movNo"] = mov
+    return f"{BOOKING_URL}?{urllib.parse.urlencode(q)}"
+
+
+def link(url, label):
+    return f'<a href="{html.escape(url, quote=True)}">{html.escape(label)}</a>'
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (personal open-alert script)",
     "Accept": "application/json",
@@ -156,7 +172,19 @@ def tg(method, **params):
 
 
 def send(chat_id, text, **extra):
-    print(f"-> {chat_id}: {text[:200]}")
+    if extra.get("parse_mode") == "HTML":
+        plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+        print(f"-> {chat_id}: {plain[:200]}")
+        try:  # 태그 길이는 텔레그램 글자 수 제한에 안 들어가므로 자르지 않음 (줄 수는 만들 때 제한)
+            return tg("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True, **extra)
+        except TelegramError as e:
+            if e.code != 400:
+                raise
+            print(f"HTML 전송 실패, 일반 글로 다시 보냄: {e.desc}")
+            extra.pop("parse_mode")
+            text = plain
+    else:
+        print(f"-> {chat_id}: {text[:200]}")
     return tg("sendMessage", chat_id=chat_id, text=text[:4000],
               disable_web_page_preview=True, **extra)
 
@@ -641,14 +669,16 @@ def build_alert(shows, firsts=()):
                                                    str(x[1].get("scnsrtTm")))):
         name = mov_name(s) if is_imax(s) else f"{mov_name(s)} [{hall_label(s)}]"
         grouped.setdefault(site_no, {}).setdefault(s["scnYmd"], {}).setdefault(
-            name, []).append(fmt_time(s.get("scnsrtTm")))
+            (name, mov_no(s)), []).append(fmt_time(s.get("scnsrtTm")))
     lines = []
     for site_no, by_day in grouped.items():
-        lines.append(f"[{SEOUL_IMAX[site_no]}]")
+        lines.append(f"[{html.escape(SEOUL_IMAX[site_no])}]")
         for ymd, movies in by_day.items():
-            for mv, times in movies.items():
-                lines.append(f"• {fmt_date(ymd)} {mv}: {', '.join(times)}")
-    names = ", ".join(SEOUL_IMAX[n] for n in grouped)
+            for (mv, mov), times in movies.items():
+                # 날짜+영화를 누르면 그 극장/날짜/영화로 예매 페이지가 바로 열림
+                lines.append(f"• {link(book_url(site_no, ymd, mov), f'{fmt_date(ymd)} {mv}')}: "
+                             f"{html.escape(', '.join(times))}")
+    names = html.escape(", ".join(SEOUL_IMAX[n] for n in grouped))
     kind = "IMAX 예매 오픈!" if all(is_imax(s) for _, s in shows) else "예매 오픈!"
     more = f"\n… 외 {len(lines) - 50}줄은 예매 페이지에서 확인" if len(lines) > 50 else ""
     return (f"{ICON_OPEN} {kind} {names} 새 회차 {len(shows)}개\n"
@@ -660,9 +690,9 @@ def build_date_alert(by_site, footer=True):
     lines = []
     for no in SEOUL_IMAX:
         if no in by_site:
-            days = ", ".join(fmt_date(d) + (" IMAX" if has else "")
+            days = ", ".join(link(book_url(no, d), fmt_date(d)) + (" IMAX" if has else "")
                              for d, has in sorted(by_site[no].items()))
-            lines.append(f"[{SEOUL_IMAX[no]}] {days}")
+            lines.append(f"[{html.escape(SEOUL_IMAX[no])}] {days}")
     text = f"{ICON_DATE} 새 예매 날짜 오픈\n" + "\n".join(lines)
     if footer:
         text += (f"\n(IMAX 표시가 없는 날짜는 아직 IMAX 회차가 없어요)\n{BOOKING_URL}"
@@ -864,7 +894,7 @@ def _run_scan():
                     text = build_alert(mine, firsts)
                 else:
                     text = build_date_alert(my_dates)
-                send(chat_id, text, **extra)
+                send(chat_id, text, parse_mode="HTML", **extra)
                 sent += 1
             except TelegramError as e:
                 print(f"{chat_id} 전송 실패: {e}")
@@ -900,6 +930,14 @@ def lambda_handler(event, context):
     if event.get("test_notify"):
         admin_notify(f"{ICON_TEST} CGV 알리미 테스트\n알림이 정상적으로 도착했어요.")
         return {"result": "test notify sent"}
+    if event.get("test_alert"):  # 링크 확인용 예시 알림 (관리자에게만)
+        sample = [("0013", {"scnYmd": "20261216", "scnsNo": "018", "scnSseq": "1", "scnsrtTm": "1000",
+                            "scnsNm": "IMAX관", "movkndDsplNm": "IMAX LASER 2D",
+                            "movNm": "듄-파트 3 (테스트)", "movNo": "30001790"})]
+        text = (build_date_alert({"0074": {"20261216": True}}, footer=False) + "\n\n"
+                + build_alert(sample))
+        send(os.environ["TELEGRAM_CHAT_ID"], f"{ICON_TEST} 예시 알림 (링크 확인용)\n\n" + text, parse_mode="HTML")
+        return {"result": "test alert sent"}
     if event.get("setup_webhook"):
         return setup_webhook(event["setup_webhook"])
     result = run_scan()
