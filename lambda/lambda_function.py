@@ -683,7 +683,7 @@ def build_alert(shows, firsts=()):
     kind = "IMAX 예매 오픈!" if all(is_imax(s) for _, s in shows) else "예매 오픈!"
     more = f"\n… 외 {len(lines) - 50}줄은 예매 페이지에서 확인" if len(lines) > 50 else ""
     return (f"{ICON_OPEN} {kind} {names} 새 회차 {len(shows)}개\n"
-            + "\n".join(lines[:50]) + more + f"\n{BOOKING_URL}\n\n변경: /settings (극장), /movies (영화)")
+            + "\n".join(lines[:50]) + more + "\n\n변경: /settings (극장), /movies (영화)")
 
 
 def build_date_alert(by_site, footer=True):
@@ -696,7 +696,7 @@ def build_date_alert(by_site, footer=True):
             lines.append(f"[{html.escape(SEOUL_IMAX[no])}] {days}")
     text = f"{ICON_DATE} 새 예매 날짜 오픈\n" + "\n".join(lines)
     if footer:
-        text += (f"\n(IMAX 표시가 없는 날짜는 아직 IMAX 회차가 없어요)\n{BOOKING_URL}"
+        text += ("\n(IMAX 표시가 없는 날짜는 아직 IMAX 회차가 없어요)"
                  "\n\n변경: /settings (극장), /movies (영화)")
     return text
 
