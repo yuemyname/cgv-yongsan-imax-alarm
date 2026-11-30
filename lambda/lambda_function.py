@@ -63,6 +63,14 @@ MAX_BACKOFF_MIN = 30
 LOCK_KEY = "scan.lock"
 LOCK_TTL_SEC = 150  # 이보다 오래된 잠금은 비정상 종료로 보고 무시
 FULL_SCAN_SEC = int(os.getenv("FULL_SCAN_SEC", "0") or 0)  # 0 = 매번 전체 조회
+# 우선 감시 영화: "movNo[:이름],movNo[:이름]" 예) "30001943:어벤져스 둠스데이,30001790:듄-파트 3"
+# 매 조회마다 극장별로 이 영화의 IMAX 날짜만 따로 확인(searchSiteScnscYmdListByMov, attrCd=04)하고,
+# 새 날짜가 생기면 빠른 조회에서도 그 날짜를 바로 상세 조회함 (이미 다른 IMAX가 있는 날짜여도)
+PRIORITY_MOVIES = {}
+for _item in os.getenv("PRIORITY_MOVIES", "").split(","):
+    _no, _, _nm = _item.strip().partition(":")
+    if _no.strip().isdigit():
+        PRIORITY_MOVIES[_no.strip()] = _nm.strip() or _no.strip()
 # 조회를 매분 이 초에 맞춰 시작 (예: 0 -> 매분 00초). 비우면 호출되자마자 조회.
 # AWS 스케줄은 초를 지정할 수 없어서, 호출된 뒤 그 초까지 기다렸다가 조회함 (최대 약 1분 대기)
 _scan_sec = os.getenv("SCAN_SECOND", "").strip()
@@ -453,6 +461,7 @@ def setup_webhook(url):
 # ───────────────────────── CGV 조회 ─────────────────────────
 API_DESC = {
     "searchSiteScnscYmdListBySite": "날짜 목록",
+    "searchSiteScnscYmdListByMov": "우선 영화 IMAX 날짜",
     "searchMovScnInfo": "상영 회차",
 }
 
@@ -519,26 +528,50 @@ def key_site(key):
     return key.split("|")[1]
 
 
-def scan_site(site_no, today, movie_kw, skip_dates=()):
-    """skip_dates 에 있는 날짜는 건너뜀. (찾은 회차, 확인한 날짜, IMAX가 있는 날짜) 반환"""
+def priority_dates(site_no, today):
+    """우선 감시 영화별 IMAX 날짜 {movNo: set(날짜)}, 실패한 영화는 오류 목록으로"""
+    now, errs = {}, []
+    for mov in PRIORITY_MOVIES:
+        time.sleep(REQUEST_GAP_SEC)
+        try:
+            rows = get_json("searchSiteScnscYmdListByMov", siteNo=site_no, movNo=mov,
+                            div="CUST_EXPO_MOVTYP_CD", attrCd="04")
+            now[mov] = {r["scnYmd"] for r in rows if r.get("scnYmd", "") >= today}
+        except Exception as e:  # 우선 감시가 실패해도 극장 조회는 계속
+            errs.append(e)
+    return now, errs
+
+
+def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None):
+    """skip_dates 에 있는 날짜는 건너뜀. 단 우선 감시 영화의 새 IMAX 날짜는 항상 조회.
+    (찾은 회차, 확인한 날짜, IMAX가 있는 날짜, 우선 영화 IMAX 날짜, 우선 영화 새 날짜, 우선 감시 오류) 반환"""
     found, imax_dates = {}, set()
     dates = [d["scnYmd"] for d in get_json("searchSiteScnscYmdListBySite", siteNo=site_no)
              if d["scnYmd"] >= today]
-    checked = [d for d in dates if d not in skip_dates]
+    prio_now, prio_errs = priority_dates(site_no, today)
+    prio_new = {}
+    for mov, ds in prio_now.items():
+        if prio_prev is None or mov not in prio_prev:
+            continue  # 처음 감시하는 영화/극장: 기준선만 저장
+        added = ds - set(prio_prev[mov])
+        if added:
+            prio_new[mov] = added
+    force = set().union(*prio_new.values()) if prio_new else set()
+    checked = sorted({d for d in dates if d not in skip_dates} | force)
     for ymd in checked:
         time.sleep(REQUEST_GAP_SEC)
         for s in get_json("searchMovScnInfo", siteNo=site_no, scnYmd=ymd, rtctlScopCd="08"):
             if is_target(s, movie_kw):
                 found[show_key(site_no, s)] = s
                 imax_dates.add(ymd)
-    return found, set(dates), imax_dates
+    return found, set(dates), imax_dates, prio_now, prio_new, prio_errs
 
 
 def load_state():
     data, _ = s3_get(STATE_KEY)
     if not data:
         return {"seen": set(), "tracked": set(), "failures": 0, "imax_dates": {}, "full_at": 0,
-                "known": {}, "alerted": None, "open_dates": {}}
+                "known": {}, "alerted": None, "open_dates": {}, "prio": {}}
     st = {"seen": set(data.get("seen", [])), "failures": int(data.get("failures", 0)),
           "tracked": set(data.get("tracked", [])),
           "imax_dates": {k: set(v) for k, v in (data.get("imax_dates") or {}).items()},
@@ -546,6 +579,8 @@ def load_state():
           "alerted": data.get("alerted"),  # 마지막으로 관리자에게 알린 오류 (정상이면 None)
           # 극장별로 지금까지 본 예매 날짜 (없는 극장은 다음 조회에서 알림 없이 채움)
           "open_dates": {k: set(v) for k, v in (data.get("open_dates") or {}).items()},
+          # 극장별 우선 감시 영화의 IMAX 날짜 {극장: {movNo: [날짜]}}
+          "prio": {k: {m: set(v) for m, v in by.items()} for k, by in (data.get("prio") or {}).items()},
           # 극장별로 IMAX 예매가 열린 적 있는 영화 {극장: {movNo: [이름, 마지막 상영일]}}
           # v3 에서 올라오면 비어 있음 -> 다음 조회에서 알림 없이 채움
           "known": {k: {m: list(v) for m, v in by.items()}
@@ -566,6 +601,8 @@ def save_state(st):
         "tracked": sorted(st["tracked"]),
         "failures": st["failures"],
         "alerted": st.get("alerted"),
+        "prio": {k: {m: sorted(d for d in v if d >= today) for m, v in by.items() if m in PRIORITY_MOVIES}
+                 for k, by in st["prio"].items() if k in st["tracked"]},
         "open_dates": {k: sorted(d for d in v if d >= today)
                        for k, v in st["open_dates"].items() if k in st["tracked"]},
         "imax_dates": {k: sorted(d for d in v if d >= today)
@@ -665,7 +702,7 @@ def notify_errors(st, failed, all_failed):
         tail = (f"모든 극장 조회 실패 (연속 {st['failures']}회). "
                 f"다음 조회는 약 {min(2 ** st['failures'], MAX_BACKOFF_MIN)}분 뒤예요.")
     else:
-        tail = "나머지 극장은 정상 조회됐어요."
+        tail = "나머지 조회는 정상이에요."
     if any(getattr(e, "status", None) == 429 for _, e in failed):
         tail += "\n429 = CGV가 요청이 너무 많다고 거절한 거예요."
     admin_notify(f"{ICON_WARN} CGV 조회 실패 {now_kst().strftime('%H:%M')}\n" + "\n".join(lines)
@@ -721,13 +758,24 @@ def _run_scan():
              for no in needed}
     # 극장들은 동시에 조회 (극장 안에서는 날짜를 순서대로, 요청 사이 간격 유지)
     with ThreadPoolExecutor(max_workers=len(needed)) as pool:
-        futures = {no: pool.submit(scan_site, no, today, movie_kw, skips[no]) for no in needed}
+        futures = {no: pool.submit(scan_site, no, today, movie_kw, skips[no], st["prio"].get(no))
+                   for no in needed}
     found, ok_sites, errors, failed = {}, set(), [], []
+    prio_hits = 0
     new_dates = {}  # 극장 -> {새 예매 날짜: IMAX 회차 있음 여부}
     for no in needed:
         try:
-            f, open_dates, imax_dates = futures[no].result()
+            f, open_dates, imax_dates, prio_now, prio_new, prio_errs = futures[no].result()
             found.update(f)
+            for mov, ds in prio_new.items():
+                prio_hits += len(ds)
+                print(f"[우선 감시] {SEOUL_IMAX[no]} {PRIORITY_MOVIES.get(mov, mov)} "
+                      f"새 IMAX 날짜 {', '.join(fmt_date(d) for d in sorted(ds))}")
+            st["prio"].setdefault(no, {}).update(prio_now)
+            for e in prio_errs:
+                errors.append(f"{SEOUL_IMAX[no]}: {e}")
+                failed.append((no, e))
+                print(f"[API 오류] {SEOUL_IMAX[no]} | {e}")
             prev_dates = st["open_dates"].get(no)
             if prev_dates is not None and no in st["tracked"]:
                 added = open_dates - prev_dates
@@ -815,7 +863,7 @@ def _run_scan():
 
     result = (f"{'full' if full else 'quick'}: subs {len(subs)}, sites {len(needed)}, "
               f"imax {len(found)}, new {len(new)}, "
-              f"dates {sum(len(v) for v in new_dates.values())}, "
+              f"dates {sum(len(v) for v in new_dates.values())}, prio {prio_hits}, "
               f"first {sorted(no for _, no in firsts)}, "
               f"sent {sent}, baselined {sorted(newly_tracked)}")
     if errors:
