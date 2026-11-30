@@ -62,3 +62,4 @@ GitHub Actions 워크플로는 비활성화되어 있습니다.
 - CloudShell(콘솔 오른쪽 위 `>_`)에서:
   `aws logs filter-log-events --log-group-name /aws/lambda/cgv-test --filter-pattern '"API 오류"' --start-time $(( ($(date +%s)-86400)*1000 )) --query 'events[*].message' --output text`
 - 로그 요약: CloudShell에서 `tools/cgvstats.sh` 내용을 `~/.cgvstats.sh`로 저장하고 `source ~/.cgvstats.sh` → `cgvstats 1d` (실행/실패/알림/API 오류/시간대별 요약)
+- `SCAN_SECOND` (선택): 매분 이 초에 조회 시작 (예: `0` → 매분 00초). AWS 스케줄은 초 단위를 못 맞춰서, 호출된 뒤 그 초까지 기다렸다가 조회함 (호출당 최대 약 60초 대기, 그만큼 Lambda 실행 시간 증가)

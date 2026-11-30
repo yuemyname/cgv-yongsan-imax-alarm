@@ -63,6 +63,10 @@ MAX_BACKOFF_MIN = 30
 LOCK_KEY = "scan.lock"
 LOCK_TTL_SEC = 150  # 이보다 오래된 잠금은 비정상 종료로 보고 무시
 FULL_SCAN_SEC = int(os.getenv("FULL_SCAN_SEC", "0") or 0)  # 0 = 매번 전체 조회
+# 조회를 매분 이 초에 맞춰 시작 (예: 0 -> 매분 00초). 비우면 호출되자마자 조회.
+# AWS 스케줄은 초를 지정할 수 없어서, 호출된 뒤 그 초까지 기다렸다가 조회함 (최대 약 1분 대기)
+_scan_sec = os.getenv("SCAN_SECOND", "").strip()
+SCAN_SECOND = int(_scan_sec) % 60 if _scan_sec.lstrip("-").isdigit() else None
 STATE_KEY = "cgv-imax-state.json"
 SUBS_KEY = "subscribers.json"
 STATE_VERSION = 4  # v3: 추적 극장(tracked), v4: 극장별로 본 IMAX 영화(known)
@@ -671,7 +675,23 @@ def notify_errors(st, failed, all_failed):
     st["alerted"] = sig
 
 
+def wait_for_scan_second(now=None):
+    """SCAN_SECOND 가 정해져 있으면 다음 'mm:SS' 까지 잠깐 기다림. 기다린 초를 돌려줌"""
+    if SCAN_SECOND is None:
+        return 0.0
+    now = time.time() if now is None else now
+    target = (now // 60) * 60 + SCAN_SECOND
+    if target <= now + 0.05:  # 이번 분의 그 초는 이미 지남 -> 다음 분
+        target += 60
+    wait = target - now
+    time.sleep(wait)
+    return wait
+
+
 def run_scan():
+    waited = wait_for_scan_second()
+    if waited:
+        print(f"waited {waited:.1f}s for :{SCAN_SECOND:02d}")
     if not acquire_lock():
         return "skip: previous run still in progress"
     try:
