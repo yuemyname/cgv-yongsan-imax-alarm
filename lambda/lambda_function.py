@@ -91,6 +91,11 @@ for _item in os.getenv("PRIORITY_MOVIES", "").split(","):
 # 모든 상영관을 알릴 영화 (IMAX 없이 일반관으로만 상영하는 영화 등): "movNo,movNo"
 # 이 영화는 IMAX가 아니어도 모든 회차를 알리고, 우선 감시도 IMAX 필터 없이 전체 상영 날짜로 확인함
 ALL_FORMAT_MOVIES = {x.strip() for x in os.getenv("ALL_FORMAT_MOVIES", "").split(",") if x.strip().isdigit()}
+# 텔레그램 채널에도 알림 (봇이 채널 관리자여야 함). 예) CHANNEL_ID=@cgvimax
+CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
+CHANNEL_SITES = [x.strip() for x in os.getenv("CHANNEL_SITES", "0013").split(",") if x.strip() in SEOUL_IMAX]
+CHANNEL_ALL_FORMAT = os.getenv("CHANNEL_ALL_FORMAT", "0") == "1"  # 1 이면 ALL_FORMAT_MOVIES 일반관 회차도 채널에 보냄
+CHANNEL_DATES = os.getenv("CHANNEL_DATES", "0") == "1"  # 1 이면 📅 새 예매 날짜 알림도 채널에 보냄
 # 조회를 매분 이 초에 맞춰 시작 (예: 0 -> 매분 00초). 비우면 호출되자마자 조회.
 # AWS 스케줄은 초를 지정할 수 없어서, 호출된 뒤 그 초까지 기다렸다가 조회함 (최대 약 1분 대기)
 _scan_sec = os.getenv("SCAN_SECOND", "").strip()
@@ -662,7 +667,7 @@ def save_state(st):
     })
 
 
-def build_alert(shows, firsts=()):
+def build_alert(shows, firsts=(), footer="\n\n변경: /settings (극장), /movies (영화)"):
     """searchMovScnInfo 로 잡은 새 IMAX 회차 알림 (처음 열린 영화도 같은 형식).
     firsts 는 받는 사람 판단과 ➕ 버튼에만 쓰고 메시지에는 따로 표시하지 않음"""
     grouped = {}
@@ -683,7 +688,7 @@ def build_alert(shows, firsts=()):
     kind = "IMAX 예매 오픈!" if all(is_imax(s) for _, s in shows) else "예매 오픈!"
     more = f"\n… 외 {len(lines) - 50}줄은 예매 페이지에서 확인" if len(lines) > 50 else ""
     return (f"{ICON_OPEN} {kind} {names} 새 회차 {len(shows)}개\n"
-            + "\n".join(lines[:50]) + more + "\n\n변경: /settings (극장), /movies (영화)")
+            + "\n".join(lines[:50]) + more + footer)
 
 
 def build_date_alert(by_site, footer=True):
@@ -791,7 +796,10 @@ def _run_scan():
     subs, subs_etag = load_subs()
     if subs_etag is None and subs:  # 첫 실행: 관리자를 전체 극장 구독자로 저장
         update_subs(lambda s: None)
-    needed = [n for n in SEOUL_IMAX if any(n in u.get("sites", []) for u in subs.values())]
+    targets = dict(subs)  # 알림 받을 곳: 구독자 + 채널
+    if CHANNEL_ID and CHANNEL_SITES:
+        targets[CHANNEL_ID] = {"sites": CHANNEL_SITES, "channel": True}
+    needed = [n for n in SEOUL_IMAX if any(n in u.get("sites", []) for u in targets.values())]
     st = load_state()
     if backoff_skip(st["failures"]):
         return f"skip: backoff (failures {st['failures']})"
@@ -873,12 +881,15 @@ def _run_scan():
     sent = 0
     blocked = []
     if new or new_dates:
-        for chat_id, u in subs.items():
+        for chat_id, u in targets.items():
             movies = u.get("movies")  # None = 전체 영화
+            is_channel = u.get("channel", False)
             mine = [(key_site(k), s) for k, s in new.items()
                     if key_site(k) in u.get("sites", [])
-                    and (movies is None or mov_no(s) in movies or (key_site(k), mov_no(s)) in firsts)]
-            my_dates = {no: d for no, d in new_dates.items() if no in u.get("sites", [])}
+                    and (movies is None or mov_no(s) in movies or (key_site(k), mov_no(s)) in firsts)
+                    and (not is_channel or CHANNEL_ALL_FORMAT or is_imax(s))]
+            my_dates = ({no: d for no, d in new_dates.items() if no in u.get("sites", [])}
+                        if (not is_channel or CHANNEL_DATES) else {})
             if not mine and not my_dates:
                 continue
             extra = {}
@@ -889,18 +900,21 @@ def _run_scan():
                         [{"text": f"➕ {name} 알림 받기"[:60], "callback_data": f"am:{no}"[:64]}]
                         for no, name in sorted(add.items(), key=lambda x: x[1])[:8]]}
             try:
+                foot = {"footer": ""} if is_channel else {}  # 채널은 /settings 안내 없이
                 if mine and my_dates:
-                    text = build_date_alert(my_dates, footer=False) + "\n\n" + build_alert(mine, firsts)
+                    text = build_date_alert(my_dates, footer=False) + "\n\n" + build_alert(mine, firsts, **foot)
                 elif mine:
-                    text = build_alert(mine, firsts)
+                    text = build_alert(mine, firsts, **foot)
                 else:
                     text = build_date_alert(my_dates)
                 send(chat_id, text, parse_mode="HTML", **extra)
                 sent += 1
             except TelegramError as e:
                 print(f"{chat_id} 전송 실패: {e}")
-                if e.code == 403:  # 봇을 차단하거나 대화를 삭제한 사용자
+                if e.code == 403 and not is_channel:  # 봇을 차단하거나 대화를 삭제한 사용자
                     blocked.append(chat_id)
+                elif is_channel:
+                    admin_notify(f"{ICON_WARN} 채널 {chat_id} 전송 실패: {e}\n봇이 채널 관리자인지 확인해 주세요.")
             except Exception as e:
                 print(f"{chat_id} 전송 실패: {e}")
     if blocked:
@@ -939,6 +953,11 @@ def lambda_handler(event, context):
                 + build_alert(sample))
         send(os.environ["TELEGRAM_CHAT_ID"], f"{ICON_TEST} 예시 알림 (링크 확인용)\n\n" + text, parse_mode="HTML")
         return {"result": "test alert sent"}
+    if event.get("test_channel"):  # 채널 전송 확인용
+        if not CHANNEL_ID:
+            return {"result": "CHANNEL_ID 없음"}
+        send(CHANNEL_ID, f"{ICON_TEST} CGV IMAX 알리미 연결 확인\n새 IMAX 회차가 열리면 이 채널로 알려드릴게요.")
+        return {"result": f"test sent to {CHANNEL_ID}"}
     if event.get("setup_webhook"):
         return setup_webhook(event["setup_webhook"])
     result = run_scan()
