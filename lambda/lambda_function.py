@@ -10,6 +10,8 @@ CGV 서울 IMAX 예매 오픈 알리미 - AWS Lambda (서울 리전) 버전, 구
      정상화될 때까지 한 번만 알리고, 정상화되면 복구 알림. 로그에는 "[API 오류]" 로 남김
      극장 날짜 목록에 새 예매 날짜가 생기면 그 극장 구독자에게 알림 (IMAX 회차 유무 표시)
      구독자가 고른 영화만 알림. 단, 극장에 처음 IMAX 예매가 열린 영화는 영화 선택과 상관없이 알림
+     KOBIS(영화관입장권 통합전산망) 상영내역을 30분마다(전체 조회 때) 보고, CGV에 아직 없는 IMAX 회차가
+     등록되면 🔮 예고 알림 (기본은 관리자에게만, KOBIS_NOTIFY=subs 면 극장 구독자/채널에도)
   2) Function URL (텔레그램 웹훅) -> 구독자가 봇에서 극장/영화를 고르는 명령/버튼 처리
   3) 콘솔 테스트 이벤트       -> {"test_notify": true}, {"setup_webhook": "<Function URL>"}
 조회만 합니다 (로그인/예매/결제 없음).
@@ -20,6 +22,9 @@ CGV 서울 IMAX 예매 오픈 알리미 - AWS Lambda (서울 리전) 버전, 구
   TELEGRAM_CHAT_ID    관리자 chat id - 실패 경고 수신, 최초 실행 시 전체 극장 구독으로 등록
   MOVIE_KEYWORD       특정 영화만 받으려면 제목 일부 (선택)
   FULL_SCAN_SEC       전체 날짜 조회 간격(초). 기본 0 = 매번 전체 조회, 290 = 약 5분마다 (선택)
+  KOBIS_SCAN_SEC      KOBIS 상영내역 확인 간격(초). 기본 1800, 0 = 끔 (선택)
+  KOBIS_DAYS          KOBIS에서 오늘부터 며칠 뒤까지 볼지. 기본 35 (선택)
+  KOBIS_NOTIFY        🔮 알림 받을 곳. admin(기본) = 관리자만, subs = 극장 구독자 + 채널 (선택)
 
 S3 파일
   cgv-imax-state.json   이미 본 회차, 추적 중인 극장, 극장별로 본 IMAX 영화, 연속 실패 횟수
@@ -32,6 +37,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import html
+from html.parser import HTMLParser
 import re
 import json
 import os
@@ -100,6 +106,20 @@ CHANNEL_DATES = os.getenv("CHANNEL_DATES", "0") == "1"  # 1 이면 📅 새 예�
 # AWS 스케줄은 초를 지정할 수 없어서, 호출된 뒤 그 초까지 기다렸다가 조회함 (최대 약 1분 대기)
 _scan_sec = os.getenv("SCAN_SECOND", "").strip()
 SCAN_SECOND = int(_scan_sec) % 60 if _scan_sec.lstrip("-").isdigit() else None
+# KOBIS(영화관입장권 통합전산망) 상영내역으로 CGV 예매 오픈 전에 등록된 IMAX 일정을 미리 알림
+# 극장이 KOBIS에 스케줄을 먼저 보내는 경우가 있어서, CGV에 아직 없는 IMAX 회차가 보이면 🔮 알림
+KOBIS_URL = "https://www.kobis.or.kr/kobis/business/mast/thea/findShowHistorySc.do"
+KOBIS_THEA = {  # CGV siteNo -> (KOBIS 영화상영관 코드, KOBIS 상영관명)
+    "0013": ("001088", "CGV 용산아이파크몰"),
+    "0040": ("001111", "CGV 압구정"),
+    "0059": ("001158", "CGV 영등포"),
+    "0074": ("001154", "CGV 왕십리"),
+    "0199": ("001230", "CGV 천호"),
+}
+KOBIS_SCAN_SEC = int(os.getenv("KOBIS_SCAN_SEC", "1800") or 0)  # 0 = 끔, 기본 30분마다
+KOBIS_DAYS = int(os.getenv("KOBIS_DAYS", "35") or 35)  # 오늘부터 며칠 뒤까지 볼지
+KOBIS_NOTIFY = os.getenv("KOBIS_NOTIFY", "admin").strip()  # admin = 관리자만, subs = 구독자/채널에도
+KOBIS_GAP_SEC = 1.0
 STATE_KEY = "cgv-imax-state.json"
 SUBS_KEY = "subscribers.json"
 STATE_VERSION = 4  # v3: 추적 극장(tracked), v4: 극장별로 본 IMAX 영화(known)
@@ -112,6 +132,7 @@ ICON_OPEN = "\U0001F3AC"
 ICON_TEST = "\U0001F514"
 ICON_WARN = "⚠️"
 ICON_DATE = "\U0001F4C5"
+ICON_SOON = "\U0001F52E"
 
 s3 = boto3.client("s3")
 
@@ -195,13 +216,17 @@ def send(chat_id, text, **extra):
               disable_web_page_preview=True, **extra)
 
 
-def admin_notify(text):
+def admin_notify(text, **extra):
     admin = os.getenv("TELEGRAM_CHAT_ID")
     if admin:
         try:
-            send(admin, text)
+            send(admin, text, **extra)
         except Exception as e:
             print(f"관리자 알림 실패: {e}")
+
+
+def admin_notify_html(text):
+    admin_notify(text, parse_mode="HTML")
 
 
 def webhook_secret():
@@ -620,11 +645,199 @@ def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None):
     return found, set(dates), imax_dates, prio_now, prio_new, prio_errs, real_imax
 
 
+# ───────────────────────── KOBIS 상영내역 (예매 전 일정) ─────────────────────────
+class KobisError(Exception):
+    pass
+
+
+class _ShowTableParser(HTMLParser):
+    """KOBIS 상영내역 표 -> [(날짜, 상영관, 칸 텍스트, 빨간색 여부)]
+    표 구조: <td class=tac rowspan=N>2026-12-21</td><td class=tac>IMAX관</td><td class=left>회차</td>...
+    같은 날짜의 두 번째 상영관부터는 날짜 칸이 없음. 판매 기록 없는(스케줄로만 온) 회차는 <font color=red>"""
+
+    def __init__(self):
+        super().__init__()
+        self.cells, self.rows = None, []
+        self.cell = None  # 지금 읽는 td: [class, 텍스트 조각, 빨간색]
+        self.date = self.hall = None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "table":
+            self.date = self.hall = None
+        elif tag == "tr":
+            self.cells = []
+        elif tag == "td" and self.cells is not None:
+            self.cell = [a.get("class") or "", [], False]
+        elif self.cell is not None:
+            if tag == "br":
+                self.cell[1].append("\n")
+            elif tag == "font" and "red" in (a.get("color") or "").lower():
+                self.cell[2] = True
+
+    def handle_endtag(self, tag):
+        if tag == "td" and self.cell is not None:
+            self.cells.append((self.cell[0], "".join(self.cell[1]).strip(), self.cell[2]))
+            self.cell = None
+        elif tag == "tr" and self.cells is not None:
+            self._row(self.cells)
+            self.cells = None
+
+    def handle_data(self, data):
+        if self.cell is not None:
+            self.cell[1].append(data)
+
+    def _row(self, cells):
+        tac = [t for c, t, _ in cells if "tac" in c]
+        if tac and re.fullmatch(r"\d{4}-\d{2}-\d{2}", tac[0]):
+            self.date = tac[0].replace("-", "")
+            tac = tac[1:]
+        if tac:
+            self.hall = tac[0]
+        if not self.date:
+            return
+        for c, text, red in cells:
+            if "left" in c and text:
+                self.rows.append((self.date, self.hall or "", text, red))
+
+
+def parse_kobis(page):
+    """상영내역 HTML -> [{ymd, hhmm, title, movie, fmt, hall, red}]"""
+    p = _ShowTableParser()
+    p.feed(page)
+    shows = []
+    for ymd, hall, text, red in p.rows:
+        lines = [x.strip() for x in text.split("\n") if x.strip()]
+        m = re.match(r"(\d{1,2}):(\d{2})", lines[0]) if lines else None
+        if not m or len(lines) < 2:
+            continue
+        title = " ".join(lines[1:])
+        f = re.search(r"\(([^()]*)\)\s*$", title)
+        fmt = f.group(1).strip() if f else ""
+        movie = title[:f.start()].strip() if f else title
+        shows.append({"ymd": ymd, "hhmm": f"{int(m.group(1)):02d}{m.group(2)}", "title": title,
+                      "movie": movie, "fmt": fmt, "hall": hall, "red": red})
+    return shows
+
+
+def kobis_is_imax(show):
+    return "imax" in show["fmt"].lower()
+
+
+def fetch_kobis(site_no, start, end):
+    """극장 하나의 상영내역 (start~end, YYYYMMDD). 토큰/쿠키 없이 폼 POST 한 번"""
+    cd, nm = KOBIS_THEA[site_no]
+    form = {"theaCd": cd, "theaArea": "Y",
+            "showStartDt": f"{start[:4]}-{start[4:6]}-{start[6:]}",
+            "showEndDt": f"{end[:4]}-{end[4:6]}-{end[6:]}",
+            "sWideareaCd": "", "sBasareaCd": "", "sTheaCd": "", "choice": "2", "sTheaNm": nm}
+    req = urllib.request.Request(KOBIS_URL, data=urllib.parse.urlencode(form).encode(), headers={
+        "User-Agent": HEADERS["User-Agent"], "Content-Type": "application/x-www-form-urlencoded",
+        "Referer": KOBIS_URL})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as res:
+            page = res.read().decode(res.headers.get_content_charset() or "utf-8", "ignore")
+    except urllib.error.HTTPError as e:
+        raise KobisError(f"KOBIS 상영내역 {nm} -> HTTP {e.code} {e.reason}") from None
+    except (urllib.error.URLError, OSError) as e:
+        raise KobisError(f"KOBIS 상영내역 {nm} -> 연결 실패 {getattr(e, 'reason', e)}") from None
+    if "상영일자" not in page:
+        raise KobisError(f"KOBIS 상영내역 {nm} -> 상영 내역 표가 없는 응답 (필수값 누락 등)")
+    return parse_kobis(page)
+
+
+def kobis_key(s):
+    return f"{s['ymd']}|{s['hhmm']}|{s['title']}"
+
+
+def build_soon_alert(by_site):
+    """by_site: {극장: [KOBIS 회차]} - CGV 예매 전 등록된 IMAX 일정"""
+    lines = []
+    for no in SEOUL_IMAX:
+        if no not in by_site:
+            continue
+        lines.append(f"[{html.escape(SEOUL_IMAX[no])}]")
+        grouped = {}
+        for s in sorted(by_site[no], key=lambda x: (x["ymd"], x["hhmm"])):
+            grouped.setdefault((s["ymd"], s["movie"]), []).append(fmt_time(s["hhmm"]))
+        for (ymd, movie), times in grouped.items():
+            lines.append(f"• {link(book_url(no, ymd), fmt_date(ymd))} {html.escape(movie)}: "
+                         f"{html.escape(', '.join(times))}")
+    more = f"\n… 외 {len(lines) - 40}줄" if len(lines) > 40 else ""
+    return (f"{ICON_SOON} IMAX 일정 등록 (CGV 예매 전)\n" + "\n".join(lines[:40]) + more
+            + "\n\n영화관입장권 통합전산망(KOBIS)에 먼저 올라온 일정이에요. "
+              "CGV 예매가 열리면 🎬 알림이 와요. 시간은 바뀔 수 있어요.")
+
+
+def scan_kobis(st, sites, today):
+    """KOBIS_SCAN_SEC 마다 KOBIS 상영내역을 보고, CGV에 아직 없는 새 IMAX 회차를 {극장: [회차]} 로 돌려줌.
+    처음 보는 극장은 기준선만 저장하고, 그때 CGV에 없는 회차는 관리자에게 한 번 요약해서 보냄"""
+    if KOBIS_SCAN_SEC <= 0 or time.time() - st["kobis_at"] < KOBIS_SCAN_SEC:
+        return None, [], {}
+    end = (now_kst() + timedelta(days=KOBIS_DAYS)).strftime("%Y%m%d")
+    # CGV에서 이미 본 회차 (날짜, 극장, 시작시각)
+    cgv = {(k.split("|")[0], key_site(k), k.split("|")[4]) for k in st["seen"]}
+    new, baseline, errs = {}, {}, []
+    for i, no in enumerate(s for s in SEOUL_IMAX if s in sites):
+        if i:
+            time.sleep(KOBIS_GAP_SEC)
+        try:
+            shows = [s for s in fetch_kobis(no, today, end) if kobis_is_imax(s) and s["ymd"] >= today]
+        except Exception as e:
+            errs.append(f"{SEOUL_IMAX[no]}: {e}")
+            print(f"[KOBIS 오류] {SEOUL_IMAX[no]} | {e}")
+            continue
+        prev = st["kobis"].get(no)
+        pending = [s for s in shows if (s["ymd"], no, s["hhmm"]) not in cgv]
+        if prev is None:
+            if pending and no in st["tracked"]:
+                baseline[no] = pending
+        else:
+            added = [s for s in pending if kobis_key(s) not in prev]
+            if added and no in st["tracked"]:
+                new[no] = added
+        st["kobis"][no] = (prev or set()) | {kobis_key(s) for s in shows}
+    st["kobis_at"] = time.time()  # 실패해도 다음 조회는 KOBIS_SCAN_SEC 뒤 (KOBIS에 부담 주지 않게)
+    return new, errs, baseline
+
+
+def notify_kobis(st, new, errs, baseline, targets):
+    """🔮 알림 전송. KOBIS_NOTIFY=admin 이면 관리자만, subs 면 극장 구독자/채널에도"""
+    sent = 0
+    if baseline:
+        admin_notify_html(f"{ICON_SOON} KOBIS 감시 시작: 지금 CGV에 없는 IMAX 일정\n\n"
+                          + build_soon_alert(baseline).split("\n", 1)[1])
+    if new:
+        if KOBIS_NOTIFY == "subs":
+            for chat_id, u in targets.items():
+                mine = {no: v for no, v in new.items() if no in u.get("sites", [])}
+                if not mine:
+                    continue
+                try:
+                    send(chat_id, build_soon_alert(mine), parse_mode="HTML")
+                    sent += 1
+                except Exception as e:
+                    print(f"{chat_id} KOBIS 알림 전송 실패: {e}")
+        else:
+            admin_notify_html(build_soon_alert(new))
+            sent += 1
+    sig = sorted(e.split(":")[0] for e in errs) or None  # 실패한 극장 목록 (같은 실패는 한 번만)
+    if errs and sig != st.get("kobis_alerted"):
+        admin_notify(f"{ICON_WARN} KOBIS 조회 실패 {now_kst().strftime('%H:%M')}\n"
+                     + "\n".join(f"• {e}"[:300] for e in errs)
+                     + "\nCGV 예매 알림은 영향 없어요.")
+    elif not errs and st.get("kobis_alerted"):
+        admin_notify("✅ KOBIS 조회가 다시 정상이에요")
+    st["kobis_alerted"] = sig
+    return sent
+
+
 def load_state():
     data, _ = s3_get(STATE_KEY)
     if not data:
         return {"seen": set(), "tracked": set(), "failures": 0, "imax_dates": {}, "full_at": 0,
-                "known": {}, "alerted": None, "open_dates": {}, "prio": {}}
+                "known": {}, "alerted": None, "open_dates": {}, "prio": {},
+                "kobis": {}, "kobis_at": 0, "kobis_alerted": None}
     st = {"seen": set(data.get("seen", [])), "failures": int(data.get("failures", 0)),
           "tracked": set(data.get("tracked", [])),
           "imax_dates": {k: set(v) for k, v in (data.get("imax_dates") or {}).items()},
@@ -637,7 +850,11 @@ def load_state():
           # 극장별로 IMAX 예매가 열린 적 있는 영화 {극장: {movNo: [이름, 마지막 상영일]}}
           # v3 에서 올라오면 비어 있음 -> 다음 조회에서 알림 없이 채움
           "known": {k: {m: list(v) for m, v in by.items()}
-                    for k, by in (data.get("known") or {}).items()}}
+                    for k, by in (data.get("known") or {}).items()},
+          # 극장별로 KOBIS에서 본 IMAX 회차 "날짜|시각|제목" (없는 극장은 다음 KOBIS 조회에서 기준선)
+          "kobis": {k: set(v) for k, v in (data.get("kobis") or {}).items()},
+          "kobis_at": float(data.get("kobis_at", 0)),
+          "kobis_alerted": data.get("kobis_alerted")}
     if data.get("v") == 2:  # 서울 5곳 전체를 추적하던 이전 버전
         st["tracked"] = set(SEOUL_IMAX)
     elif data.get("v") not in (3, STATE_VERSION):  # 그보다 오래된 형식은 처음부터
@@ -663,6 +880,10 @@ def save_state(st):
         "known": {k: {m: v for m, v in by.items() if v[1] >= forget}
                   for k, by in st["known"].items() if k in st["tracked"]},
         "full_at": st["full_at"],
+        "kobis": {k: sorted(x for x in v if x[:8] >= today)
+                  for k, v in st["kobis"].items() if k in st["tracked"]},
+        "kobis_at": st["kobis_at"],
+        "kobis_alerted": st.get("kobis_alerted"),
         "updated": now_kst().isoformat(timespec="seconds"),
     })
 
@@ -925,6 +1146,18 @@ def _run_scan():
         st["full_at"] = time.time()
     # 이번에 실패한 극장은 추적 상태를 유지 (다음 성공 때 놓친 회차를 알림)
     st["tracked"] = ok_sites | (st["tracked"] & set(needed))
+
+    # KOBIS: CGV 예매 전에 등록된 IMAX 일정 (CGV 조회 결과를 반영한 뒤 비교)
+    # 전체 조회 때만 비교: 빠른 조회는 이미 IMAX가 있는 날짜를 건너뛰어서 CGV에 막 열린 회차를 모를 수 있음
+    soon = None
+    try:
+        ksites = [n for n in needed if n in ok_sites and n not in {no for no, _ in failed}]
+        if full and ksites:
+            soon, kerrs, kbase = scan_kobis(st, ksites, today)
+            if soon is not None:
+                sent += notify_kobis(st, soon, kerrs, kbase, targets)
+    except Exception as e:  # KOBIS 쪽 문제로 CGV 알림 상태 저장이 막히면 안 됨
+        print(f"[KOBIS 오류] {e}")
     save_state(st)
 
     result = (f"{'full' if full else 'quick'}: subs {len(subs)}, sites {len(needed)}, "
@@ -932,6 +1165,8 @@ def _run_scan():
               f"dates {sum(len(v) for v in new_dates.values())}, prio {prio_hits}, "
               f"first {sorted(no for _, no in firsts)}, "
               f"sent {sent}, baselined {sorted(newly_tracked)}")
+    if soon is not None:
+        result += f", kobis {sum(len(v) for v in soon.values())}"
     if errors:
         result += f", partial errors {len(errors)}"
     return result

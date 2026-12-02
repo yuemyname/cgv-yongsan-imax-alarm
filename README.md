@@ -73,3 +73,4 @@ GitHub Actions 워크플로는 비활성화되어 있습니다.
 - 알림 링크: 각 날짜·영화 줄을 누르면 CGV 예매 페이지가 그 극장·날짜·영화로 바로 열림 (`https://cgv.co.kr/cnm/movieBook/cinema?siteNo=0013&siteNm=용산아이파크몰&scnYmd=20261216&movNo=30001790`). 📅 새 날짜는 극장·날짜로 열림
 - 테스트 이벤트 `{"test_alert": true}`: 링크가 들어간 예시 알림을 관리자에게 보냄
 - 채널 알림: `CHANNEL_ID`(예: `@cgvimax`, 봇이 채널 관리자여야 함), `CHANNEL_SITES`(기본 `0013` 용산), `CHANNEL_ALL_FORMAT`(1이면 일반관 회차도), `CHANNEL_DATES`(1이면 📅 새 날짜도). 기본은 용산·모든 영화·IMAX 회차만. 테스트 이벤트 `{"test_channel": true}`
+- KOBIS 예고 알림 🔮: 영화관입장권 통합전산망(KOBIS) 상영내역을 30분마다(전체 조회 때) 극장당 1번 조회(`findShowHistorySc.do` 폼 POST, 토큰 불필요). CGV에 아직 없는 IMAX 회차가 KOBIS에 등록되면 "CGV 예매 전" 예고 알림. 극장이 KOBIS에 스케줄을 먼저 보내는 경우가 있음 (예: 영등포 12/21 듄3 IMAX가 CGV 오픈 전에 KOBIS에 등록됨). `KOBIS_SCAN_SEC`(기본 1800, 0=끔), `KOBIS_DAYS`(기본 35), `KOBIS_NOTIFY`(`admin` 기본=관리자만, `subs`=극장 구독자+채널). 처음 실행 때는 지금 CGV에 없는 KOBIS 일정을 관리자에게 한 번 요약. KOBIS 실패는 CGV 알림에 영향 없음
