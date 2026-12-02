@@ -22,6 +22,8 @@ CGV 서울 IMAX 예매 오픈 알리미 - AWS Lambda (서울 리전) 버전, 구
   TELEGRAM_CHAT_ID    관리자 chat id - 실패 경고 수신, 최초 실행 시 전체 극장 구독으로 등록
   MOVIE_KEYWORD       특정 영화만 받으려면 제목 일부 (선택)
   FULL_SCAN_SEC       전체 날짜 조회 간격(초). 기본 0 = 매번 전체 조회, 290 = 약 5분마다 (선택)
+  FORMAT_CHANNELS     특별관 형식별 채널 "채널:형식[:극장+극장]" 쉼표 구분 (형식 4DX/SCREENX, 극장 기본 0013)
+                      예) @yong4dx:4DX,@yongscreenx:SCREENX -> 용산 4DX/SCREENX 새 회차를 각 채널로 (선택)
   KOBIS_SCAN_SEC      KOBIS 상영내역 확인 간격(초). 기본 1800, 0 = 끔 (선택)
   KOBIS_DAYS          KOBIS에서 오늘부터 며칠 뒤까지 볼지. 기본 35 (선택)
   KOBIS_NOTIFY        🔮 알림 받을 곳. admin(기본) = 관리자만, subs = 극장 구독자 + 채널 (선택)
@@ -102,6 +104,22 @@ CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 CHANNEL_SITES = [x.strip() for x in os.getenv("CHANNEL_SITES", "0013").split(",") if x.strip() in SEOUL_IMAX]
 CHANNEL_ALL_FORMAT = os.getenv("CHANNEL_ALL_FORMAT", "0") == "1"  # 1 이면 ALL_FORMAT_MOVIES 일반관 회차도 채널에 보냄
 CHANNEL_DATES = os.getenv("CHANNEL_DATES", "0") == "1"  # 1 이면 📅 새 예매 날짜 알림도 채널에 보냄
+# 특별관 형식별 채널: "채널:형식[:극장+극장]" 쉼표 구분. 극장 기본은 용산(0013). 형식은 4DX, SCREENX
+# 예) FORMAT_CHANNELS=@yong4dx:4DX,@yongscreenx:SCREENX
+# 그 채널에는 해당 극장의 그 형식 새 회차만 보냄 (모든 영화). 봇 구독자와 IMAX 채널에는 안 감
+FORMATS = ("4DX", "SCREENX")
+FORMAT_CHANNELS = []
+for _item in os.getenv("FORMAT_CHANNELS", "").split(","):
+    _parts = [x.strip() for x in _item.strip().split(":")]
+    if len(_parts) >= 2 and _parts[0] and _parts[1].upper() in FORMATS:
+        _sites = [x for x in (_parts[2].split("+") if len(_parts) > 2 and _parts[2] else ["0013"])
+                  if x in SEOUL_IMAX]
+        if _sites:
+            FORMAT_CHANNELS.append({"chat": _parts[0], "format": _parts[1].upper(), "sites": _sites})
+EXTRA_FORMATS = {}  # 극장 -> 추가로 볼 형식들
+for _c in FORMAT_CHANNELS:
+    for _no in _c["sites"]:
+        EXTRA_FORMATS.setdefault(_no, set()).add(_c["format"])
 # 조회를 매분 이 초에 맞춰 시작 (예: 0 -> 매분 00초). 비우면 호출되자마자 조회.
 # AWS 스케줄은 초를 지정할 수 없어서, 호출된 뒤 그 초까지 기다렸다가 조회함 (최대 약 1분 대기)
 _scan_sec = os.getenv("SCAN_SECOND", "").strip()
@@ -580,11 +598,33 @@ def is_imax(s):
     return "imax" in hall or "아이맥스" in hall
 
 
-def is_target(s, movie_kw):
-    """알릴 회차: IMAX 회차 + ALL_FORMAT_MOVIES 영화의 모든 회차"""
+def show_format(s):
+    """특별관 상영 형식: 상영 형식(movkndDsplNm) 기준. 예) '4DX 2D', 'ULTRA 4DX 2D' -> 4DX,
+    'SCREENX 2D' -> SCREENX. 4DX/SCREENX 관이라도 일반 2D 상영이면 None"""
+    kind = str(s.get("movkndDsplNm") or "").upper().replace(" ", "")
+    if "4DX" in kind:
+        return "4DX"
+    if "SCREENX" in kind:
+        return "SCREENX"
+    return None
+
+
+def is_base(s):
+    """봇 구독자/IMAX 채널이 받는 회차: IMAX + ALL_FORMAT_MOVIES 영화의 모든 회차"""
+    return is_imax(s) or str(s.get("movNo") or "") in ALL_FORMAT_MOVIES
+
+
+def is_target(s, movie_kw, site_no=None):
+    """알릴 회차: 기본(is_base) + 형식 채널이 있는 극장의 4DX/SCREENX 회차"""
     movie = " ".join(str(s.get(k) or "") for k in ("movNm", "prodNm", "expoProdNm")).lower()
-    return ((is_imax(s) or str(s.get("movNo") or "") in ALL_FORMAT_MOVIES)
-            and (not movie_kw or movie_kw.lower() in movie))
+    extra = site_no is not None and show_format(s) in EXTRA_FORMATS.get(site_no, ())
+    return (is_base(s) or extra) and (not movie_kw or movie_kw.lower() in movie)
+
+
+def fmt_pair(site_no, s):
+    """형식 채널 기준선 키 '극장:형식' (IMAX/기본 회차면 None)"""
+    f = show_format(s)
+    return f"{site_no}:{f}" if f and f in EXTRA_FORMATS.get(site_no, ()) and not is_base(s) else None
 
 
 def hall_label(s):
@@ -636,9 +676,10 @@ def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None):
     for ymd in checked:
         time.sleep(REQUEST_GAP_SEC)
         for s in get_json("searchMovScnInfo", siteNo=site_no, scnYmd=ymd, rtctlScopCd="08"):
-            if is_target(s, movie_kw):
+            if is_target(s, movie_kw, site_no):
                 found[show_key(site_no, s)] = s
-                imax_dates.add(ymd)
+                if is_base(s):  # 4DX/SCREENX 는 건너뛰기 기준에 넣지 않음 (IMAX 감지 속도 유지)
+                    imax_dates.add(ymd)
                 if is_imax(s):
                     real_imax.add(ymd)
     return found, set(dates), imax_dates, prio_now, prio_new, prio_errs, real_imax
@@ -794,14 +835,14 @@ def cgv_imax_times(no, ymd):
             if is_imax(x)}
 
 
-def scan_kobis(st, results, sites, other_dates):
+def scan_kobis(st, results, sites, other_dates, cgv):
     """CGV 조회를 반영한 뒤 호출. CGV에 아직 없는 새 IMAX 회차를 {극장: [회차]} 로 돌려줌.
     results:     {극장: KOBIS 회차 목록 또는 예외}
-    sites:       이번에 CGV 전체 조회가 성공한 극장 -> 이미 본 CGV 회차(seen)와 시각까지 비교
+    sites:       이번에 CGV 전체 조회가 성공한 극장 -> cgv 와 시각까지 비교
+    cgv:         이번 전체 조회에서 찾은 CGV IMAX 회차 {(날짜, 극장, 시작시각)} (4DX/SCREENX 는 빼고)
     other_dates: 구독자가 없는 극장 {극장: CGV 예매 날짜 set 또는 예외}
                  -> 열리지 않은 날짜면 예매 전. 열린 날짜의 새 KOBIS 회차만 그 날짜 회차를 CGV에서 확인
     처음 보는 극장은 기준선만 저장하고, 그때 CGV에 없는 회차는 baseline 으로 따로 돌려줌"""
-    cgv = {(k.split("|")[0], key_site(k), k.split("|")[4]) for k in st["seen"]}  # (날짜, 극장, 시작시각)
     new, baseline, errs = {}, {}, []
     for no in SEOUL_IMAX:
         if no not in results:
@@ -851,6 +892,8 @@ def notify_kobis(st, new, errs, baseline, targets):
     if new:
         if KOBIS_NOTIFY == "subs":
             for chat_id, u in targets.items():
+                if u.get("format"):
+                    continue  # 🔮 는 IMAX 일정이라 형식 채널에는 안 보냄
                 mine = {no: v for no, v in new.items() if no in u.get("sites", [])}
                 if not mine:
                     continue
@@ -878,7 +921,7 @@ def load_state():
     if not data:
         return {"seen": set(), "tracked": set(), "failures": 0, "imax_dates": {}, "full_at": 0,
                 "known": {}, "alerted": None, "open_dates": {}, "prio": {},
-                "kobis": {}, "kobis_at": 0, "kobis_alerted": None}
+                "kobis": {}, "kobis_at": 0, "kobis_alerted": None, "fmt_tracked": set()}
     st = {"seen": set(data.get("seen", [])), "failures": int(data.get("failures", 0)),
           "tracked": set(data.get("tracked", [])),
           "imax_dates": {k: set(v) for k, v in (data.get("imax_dates") or {}).items()},
@@ -895,7 +938,9 @@ def load_state():
           # 극장별로 KOBIS에서 본 IMAX 회차 "날짜|시각|제목" (없는 극장은 다음 KOBIS 조회에서 기준선)
           "kobis": {k: set(v) for k, v in (data.get("kobis") or {}).items()},
           "kobis_at": float(data.get("kobis_at", 0)),
-          "kobis_alerted": data.get("kobis_alerted")}
+          "kobis_alerted": data.get("kobis_alerted"),
+          # 기준선을 잡은 '극장:형식' (형식 채널을 새로 켜면 기존 회차는 알리지 않고 기준선만)
+          "fmt_tracked": set(data.get("fmt_tracked") or [])}
     if data.get("v") == 2:  # 서울 5곳 전체를 추적하던 이전 버전
         st["tracked"] = set(SEOUL_IMAX)
     elif data.get("v") not in (3, STATE_VERSION):  # 그보다 오래된 형식은 처음부터
@@ -925,17 +970,22 @@ def save_state(st):
                   for k, v in st["kobis"].items() if k in SEOUL_IMAX},  # 구독자 없는 극장도 KOBIS는 봄
         "kobis_at": st["kobis_at"],
         "kobis_alerted": st.get("kobis_alerted"),
+        "fmt_tracked": sorted(p for p in st["fmt_tracked"]
+                              if p.split(":")[1] in EXTRA_FORMATS.get(p.split(":")[0], ())),
         "updated": now_kst().isoformat(timespec="seconds"),
     })
 
 
-def build_alert(shows, firsts=(), footer="\n\n변경: /settings (극장), /movies (영화)"):
+def build_alert(shows, firsts=(), footer="\n\n변경: /settings (극장), /movies (영화)", fmt=None):
     """searchMovScnInfo 로 잡은 새 IMAX 회차 알림 (처음 열린 영화도 같은 형식).
     firsts 는 받는 사람 판단과 ➕ 버튼에만 쓰고 메시지에는 따로 표시하지 않음"""
     grouped = {}
     for site_no, s in sorted(shows, key=lambda x: (list(SEOUL_IMAX).index(x[0]), x[1]["scnYmd"],
                                                    str(x[1].get("scnsrtTm")))):
-        name = mov_name(s) if is_imax(s) else f"{mov_name(s)} [{hall_label(s)}]"
+        if fmt:  # 형식 채널: 관 이름 (용산 SCREENX는 관이 2개)
+            name = f"{mov_name(s)} [{str(s.get('scnsNm') or hall_label(s)).strip()}]"
+        else:
+            name = mov_name(s) if is_imax(s) else f"{mov_name(s)} [{hall_label(s)}]"
         grouped.setdefault(site_no, {}).setdefault(s["scnYmd"], {}).setdefault(
             (name, mov_no(s)), []).append(fmt_time(s.get("scnsrtTm")))
     lines = []
@@ -947,7 +997,8 @@ def build_alert(shows, firsts=(), footer="\n\n변경: /settings (극장), /movie
                 lines.append(f"• {link(book_url(site_no, ymd, mov), f'{fmt_date(ymd)} {mv}')}: "
                              f"{html.escape(', '.join(times))}")
     names = html.escape(", ".join(SEOUL_IMAX[n] for n in grouped))
-    kind = "IMAX 예매 오픈!" if all(is_imax(s) for _, s in shows) else "예매 오픈!"
+    kind = (f"{fmt} 예매 오픈!" if fmt else
+            "IMAX 예매 오픈!" if all(is_imax(s) for _, s in shows) else "예매 오픈!")
     more = f"\n… 외 {len(lines) - 50}줄은 예매 페이지에서 확인" if len(lines) > 50 else ""
     return (f"{ICON_OPEN} {kind} {names} 새 회차 {len(shows)}개\n"
             + "\n".join(lines[:50]) + more + footer)
@@ -1061,6 +1112,8 @@ def _run_scan():
     targets = dict(subs)  # 알림 받을 곳: 구독자 + 채널
     if CHANNEL_ID and CHANNEL_SITES:
         targets[CHANNEL_ID] = {"sites": CHANNEL_SITES, "channel": True}
+    for c in FORMAT_CHANNELS:
+        targets[c["chat"]] = {"sites": c["sites"], "channel": True, "format": c["format"]}
     needed = [n for n in SEOUL_IMAX if any(n in u.get("sites", []) for u in targets.values())]
     st = load_state()
     if backoff_skip(st["failures"]):
@@ -1130,19 +1183,21 @@ def _run_scan():
     notify_errors(st, failed, all_failed=False)
 
     # 이전부터 추적하던 극장의 새 회차만 알림. 새로 구독자가 생긴 극장은 조용히 기준선만 저장
-    new = {k: s for k, s in found.items() if k not in st["seen"] and key_site(k) in st["tracked"]}
+    new = {k: s for k, s in found.items() if k not in st["seen"] and key_site(k) in st["tracked"]
+           and (fmt_pair(key_site(k), s) is None or fmt_pair(key_site(k), s) in st["fmt_tracked"])}
     newly_tracked = ok_sites - st["tracked"]
 
     # 극장별로 처음 IMAX 예매가 열린 영화. 영화 목록을 처음 만드는 극장(신규 추적, 업그레이드 직후)은 제외
+    base_found = {k: s for k, s in found.items() if is_base(s)}  # 4DX/SCREENX 는 첫 오픈 판단에서 제외
     firsts = set()
-    for k, s in found.items():
+    for k, s in base_found.items():
         site_no, no = key_site(k), mov_no(s)
         by_mov = st["known"].get(site_no)
         if by_mov is not None and no not in by_mov and site_no in st["tracked"]:
             firsts.add((site_no, no))
     for no_site in ok_sites:
         st["known"].setdefault(no_site, {})
-    for k, s in found.items():
+    for k, s in base_found.items():
         entry = st["known"][key_site(k)].setdefault(mov_no(s), [mov_name(s), s["scnYmd"]])
         entry[0] = mov_name(s)
         entry[1] = max(entry[1], s["scnYmd"])
@@ -1153,12 +1208,18 @@ def _run_scan():
         for chat_id, u in targets.items():
             movies = u.get("movies")  # None = 전체 영화
             is_channel = u.get("channel", False)
-            mine = [(key_site(k), s) for k, s in new.items()
-                    if key_site(k) in u.get("sites", [])
-                    and (movies is None or mov_no(s) in movies or (key_site(k), mov_no(s)) in firsts)
-                    and (not is_channel or CHANNEL_ALL_FORMAT or is_imax(s))]
-            my_dates = ({no: d for no, d in new_dates.items() if no in u.get("sites", [])}
-                        if (not is_channel or CHANNEL_DATES) else {})
+            fmt = u.get("format")  # 형식 채널 (4DX/SCREENX)
+            if fmt:
+                mine = [(key_site(k), s) for k, s in new.items()
+                        if key_site(k) in u["sites"] and show_format(s) == fmt]
+                my_dates = {}
+            else:
+                mine = [(key_site(k), s) for k, s in new.items()
+                        if key_site(k) in u.get("sites", []) and is_base(s)
+                        and (movies is None or mov_no(s) in movies or (key_site(k), mov_no(s)) in firsts)
+                        and (not is_channel or CHANNEL_ALL_FORMAT or is_imax(s))]
+                my_dates = ({no: d for no, d in new_dates.items() if no in u.get("sites", [])}
+                            if (not is_channel or CHANNEL_DATES) else {})
             if not mine and not my_dates:
                 continue
             extra = {}
@@ -1170,6 +1231,8 @@ def _run_scan():
                         for no, name in sorted(add.items(), key=lambda x: x[1])[:8]]}
             try:
                 foot = {"footer": ""} if is_channel else {}  # 채널은 /settings 안내 없이
+                if fmt:
+                    foot["fmt"] = fmt
                 if mine and my_dates:
                     text = build_date_alert(my_dates, footer=False) + "\n\n" + build_alert(mine, firsts, **foot)
                 elif mine:
@@ -1190,6 +1253,9 @@ def _run_scan():
         update_subs(lambda s: [s.pop(c, None) for c in blocked])
 
     st["seen"] |= set(found)
+    if full:  # 전체 날짜를 본 극장은 형식 채널 기준선 완료 -> 다음부터 새 회차 알림
+        for no in ok_sites - {no for no, _ in failed}:
+            st["fmt_tracked"] |= {f"{no}:{f}" for f in EXTRA_FORMATS.get(no, ())}
     if full and not errors:
         st["full_at"] = time.time()
     # 이번에 실패한 극장은 추적 상태를 유지 (다음 성공 때 놓친 회차를 알림)
@@ -1207,7 +1273,8 @@ def _run_scan():
                     except Exception as e:
                         dst[no] = e
             ksites = {n for n in ok_sites if n not in {no for no, _ in failed}}
-            soon, kerrs, kbase = scan_kobis(st, kresults, ksites, kother)
+            cgv_imax = {(x["scnYmd"], key_site(k), str(x.get("scnsrtTm"))) for k, x in found.items() if is_imax(x)}
+            soon, kerrs, kbase = scan_kobis(st, kresults, ksites, kother, cgv_imax)
             sent += notify_kobis(st, soon, kerrs, kbase, targets)
     except Exception as e:  # KOBIS 쪽 문제로 CGV 알림 상태 저장이 막히면 안 됨
         print(f"[KOBIS 오류] {e}")
@@ -1241,11 +1308,17 @@ def lambda_handler(event, context):
                 + build_alert(sample))
         send(os.environ["TELEGRAM_CHAT_ID"], f"{ICON_TEST} 예시 알림 (링크 확인용)\n\n" + text, parse_mode="HTML")
         return {"result": "test alert sent"}
-    if event.get("test_channel"):  # 채널 전송 확인용
-        if not CHANNEL_ID:
-            return {"result": "CHANNEL_ID 없음"}
-        send(CHANNEL_ID, f"{ICON_TEST} CGV IMAX 알리미 연결 확인\n새 IMAX 회차가 열리면 이 채널로 알려드릴게요.")
-        return {"result": f"test sent to {CHANNEL_ID}"}
+    if event.get("test_channel"):  # 채널 전송 확인용 (IMAX 채널 + 형식 채널)
+        done = []
+        if CHANNEL_ID:
+            send(CHANNEL_ID, f"{ICON_TEST} CGV IMAX 알리미 연결 확인\n새 IMAX 회차가 열리면 이 채널로 알려드릴게요.")
+            done.append(CHANNEL_ID)
+        for c in FORMAT_CHANNELS:
+            names = ", ".join(SEOUL_IMAX[n] for n in c["sites"])
+            send(c["chat"], f"{ICON_TEST} CGV {names} {c['format']} 알리미 연결 확인\n"
+                            f"새 {c['format']} 회차가 열리면 이 채널로 알려드릴게요.")
+            done.append(c["chat"])
+        return {"result": f"test sent to {', '.join(done)}" if done else "CHANNEL_ID/FORMAT_CHANNELS 없음"}
     if event.get("setup_webhook"):
         return setup_webhook(event["setup_webhook"])
     result = run_scan()
