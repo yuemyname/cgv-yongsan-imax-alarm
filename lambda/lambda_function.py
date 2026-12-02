@@ -1081,19 +1081,14 @@ def _run_scan():
     # 극장들은 동시에 조회 (극장 안에서는 날짜를 순서대로, 요청 사이 간격 유지)
     # KOBIS 조회 시점이면 CGV 조회와 동시에 시작 (실행 시간이 늘어나지 않게). 비교는 CGV 결과를 반영한 뒤
     do_kobis = kobis_due(st, full)
+    # CGV 알림은 KOBIS를 기다리지 않음: CGV 결과를 먼저 처리/전송하고 KOBIS 결과는 맨 끝에서 받음
     others = [n for n in KOBIS_THEA if n not in needed] if do_kobis else []  # 구독자 없는 극장 (KOBIS만)
-    with ThreadPoolExecutor(max_workers=len(needed) + (len(KOBIS_THEA) + len(others) if do_kobis else 0)) as pool:
-        kfutures = {no: pool.submit(kobis_site, no, today) for no in KOBIS_THEA} if do_kobis else {}
-        ofutures = {no: pool.submit(kobis_cgv_site, no, today) for no in others}
-        futures = {no: pool.submit(scan_site, no, today, movie_kw, skips[no], st["prio"].get(no))
-                   for no in needed}
-    kresults, kother = {}, {}
-    for dst, futs in ((kresults, kfutures), (kother, ofutures)):
-        for no, fu in futs.items():
-            try:
-                dst[no] = fu.result()
-            except Exception as e:
-                dst[no] = e
+    pool = ThreadPoolExecutor(max_workers=len(needed) + (len(KOBIS_THEA) + len(others) if do_kobis else 0))
+    futures = {no: pool.submit(scan_site, no, today, movie_kw, skips[no], st["prio"].get(no))
+               for no in needed}
+    kfutures = {no: pool.submit(kobis_site, no, today) for no in KOBIS_THEA} if do_kobis else {}
+    ofutures = {no: pool.submit(kobis_cgv_site, no, today) for no in others}
+    pool.shutdown(wait=False)
     found, ok_sites, errors, failed = {}, set(), [], []
     prio_hits = 0
     new_dates = {}  # 극장 -> {새 예매 날짜: IMAX 회차 있음 여부}
@@ -1204,6 +1199,13 @@ def _run_scan():
     soon = None
     try:
         if do_kobis:
+            kresults, kother = {}, {}
+            for dst, futs in ((kresults, kfutures), (kother, ofutures)):
+                for no, fu in futs.items():
+                    try:
+                        dst[no] = fu.result()
+                    except Exception as e:
+                        dst[no] = e
             ksites = {n for n in ok_sites if n not in {no for no, _ in failed}}
             soon, kerrs, kbase = scan_kobis(st, kresults, ksites, kother)
             sent += notify_kobis(st, soon, kerrs, kbase, targets)
