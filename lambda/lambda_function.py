@@ -1309,11 +1309,16 @@ def lambda_handler(event, context):
         send(os.environ["TELEGRAM_CHAT_ID"], f"{ICON_TEST} 예시 알림 (링크 확인용)\n\n" + text, parse_mode="HTML")
         return {"result": "test alert sent"}
     if event.get("test_channel"):  # 채널 전송 확인용 (IMAX 채널 + 형식 채널)
+        # true = 전체, "@a,@b" = 그 채널들만
+        only = event["test_channel"]
+        only = {x.strip() for x in only.split(",") if x.strip()} if isinstance(only, str) else None
         done = []
-        if CHANNEL_ID:
+        if CHANNEL_ID and (only is None or CHANNEL_ID in only):
             send(CHANNEL_ID, f"{ICON_TEST} CGV IMAX 알리미 연결 확인\n새 IMAX 회차가 열리면 이 채널로 알려드릴게요.")
             done.append(CHANNEL_ID)
         for c in FORMAT_CHANNELS:
+            if only is not None and c["chat"] not in only:
+                continue
             names = ", ".join(SEOUL_IMAX[n] for n in c["sites"])
             send(c["chat"], f"{ICON_TEST} CGV {names} {c['format']} 알리미 연결 확인\n"
                             f"새 {c['format']} 회차가 열리면 이 채널로 알려드릴게요.")
