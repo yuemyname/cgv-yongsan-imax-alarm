@@ -119,7 +119,6 @@ KOBIS_THEA = {  # CGV siteNo -> (KOBIS 영화상영관 코드, KOBIS 상영관�
 KOBIS_SCAN_SEC = int(os.getenv("KOBIS_SCAN_SEC", "1800") or 0)  # 0 = 끔, 기본 30분마다
 KOBIS_DAYS = int(os.getenv("KOBIS_DAYS", "35") or 35)  # 오늘부터 며칠 뒤까지 볼지
 KOBIS_NOTIFY = os.getenv("KOBIS_NOTIFY", "admin").strip()  # admin = 관리자만, subs = 구독자/채널에도
-KOBIS_GAP_SEC = 1.0
 STATE_KEY = "cgv-imax-state.json"
 SUBS_KEY = "subscribers.json"
 STATE_VERSION = 4  # v3: 추적 극장(tracked), v4: 극장별로 본 IMAX 영화(known)
@@ -769,23 +768,31 @@ def build_soon_alert(by_site):
               "CGV 예매가 열리면 🎬 알림이 와요. 시간은 바뀔 수 있어요.")
 
 
-def scan_kobis(st, sites, today):
-    """KOBIS_SCAN_SEC 마다 KOBIS 상영내역을 보고, CGV에 아직 없는 새 IMAX 회차를 {극장: [회차]} 로 돌려줌.
-    처음 보는 극장은 기준선만 저장하고, 그때 CGV에 없는 회차는 관리자에게 한 번 요약해서 보냄"""
-    if KOBIS_SCAN_SEC <= 0 or time.time() - st["kobis_at"] < KOBIS_SCAN_SEC:
-        return None, [], {}
+def kobis_due(st, full):
+    """KOBIS 조회 시점: KOBIS_SCAN_SEC 가 지났고 이번이 CGV 전체 조회일 때
+    (빠른 조회는 이미 IMAX가 있는 날짜를 건너뛰어서 CGV에 막 열린 회차를 모를 수 있음)"""
+    return KOBIS_SCAN_SEC > 0 and full and time.time() - st["kobis_at"] >= KOBIS_SCAN_SEC
+
+
+def kobis_site(no, today):
+    """극장 하나의 KOBIS IMAX 회차 (CGV 조회와 동시에 별도 스레드에서 실행)"""
     end = (now_kst() + timedelta(days=KOBIS_DAYS)).strftime("%Y%m%d")
-    # CGV에서 이미 본 회차 (날짜, 극장, 시작시각)
-    cgv = {(k.split("|")[0], key_site(k), k.split("|")[4]) for k in st["seen"]}
+    return [s for s in fetch_kobis(no, today, end) if kobis_is_imax(s) and s["ymd"] >= today]
+
+
+def scan_kobis(st, results, sites):
+    """results: {극장: KOBIS 회차 목록 또는 예외}. CGV 조회를 반영한 뒤 호출.
+    CGV에 아직 없는 새 IMAX 회차를 {극장: [회차]} 로 돌려줌.
+    처음 보는 극장은 기준선만 저장하고, 그때 CGV에 없는 회차는 baseline 으로 따로 돌려줌"""
+    cgv = {(k.split("|")[0], key_site(k), k.split("|")[4]) for k in st["seen"]}  # (날짜, 극장, 시작시각)
     new, baseline, errs = {}, {}, []
-    for i, no in enumerate(s for s in SEOUL_IMAX if s in sites):
-        if i:
-            time.sleep(KOBIS_GAP_SEC)
-        try:
-            shows = [s for s in fetch_kobis(no, today, end) if kobis_is_imax(s) and s["ymd"] >= today]
-        except Exception as e:
-            errs.append(f"{SEOUL_IMAX[no]}: {e}")
-            print(f"[KOBIS 오류] {SEOUL_IMAX[no]} | {e}")
+    for no in SEOUL_IMAX:
+        if no not in results or no not in sites:
+            continue  # 이번에 CGV 조회가 실패한 극장은 비교하지 않음 (CGV 쪽 정보가 오래됐을 수 있음)
+        shows = results[no]
+        if isinstance(shows, Exception):
+            errs.append(f"{SEOUL_IMAX[no]}: {shows}")
+            print(f"[KOBIS 오류] {SEOUL_IMAX[no]} | {shows}")
             continue
         prev = st["kobis"].get(no)
         pending = [s for s in shows if (s["ymd"], no, s["hhmm"]) not in cgv]
@@ -1038,9 +1045,18 @@ def _run_scan():
     skips = {no: (st["imax_dates"].get(no, set()) if (not full and no in st["tracked"]) else set())
              for no in needed}
     # 극장들은 동시에 조회 (극장 안에서는 날짜를 순서대로, 요청 사이 간격 유지)
-    with ThreadPoolExecutor(max_workers=len(needed)) as pool:
+    # KOBIS 조회 시점이면 CGV 조회와 동시에 시작 (실행 시간이 늘어나지 않게). 비교는 CGV 결과를 반영한 뒤
+    do_kobis = kobis_due(st, full)
+    with ThreadPoolExecutor(max_workers=len(needed) * (2 if do_kobis else 1)) as pool:
+        kfutures = {no: pool.submit(kobis_site, no, today) for no in needed} if do_kobis else {}
         futures = {no: pool.submit(scan_site, no, today, movie_kw, skips[no], st["prio"].get(no))
                    for no in needed}
+    kresults = {}
+    for no, fu in kfutures.items():
+        try:
+            kresults[no] = fu.result()
+        except Exception as e:
+            kresults[no] = e
     found, ok_sites, errors, failed = {}, set(), [], []
     prio_hits = 0
     new_dates = {}  # 극장 -> {새 예매 날짜: IMAX 회차 있음 여부}
@@ -1148,14 +1164,12 @@ def _run_scan():
     st["tracked"] = ok_sites | (st["tracked"] & set(needed))
 
     # KOBIS: CGV 예매 전에 등록된 IMAX 일정 (CGV 조회 결과를 반영한 뒤 비교)
-    # 전체 조회 때만 비교: 빠른 조회는 이미 IMAX가 있는 날짜를 건너뛰어서 CGV에 막 열린 회차를 모를 수 있음
     soon = None
     try:
-        ksites = [n for n in needed if n in ok_sites and n not in {no for no, _ in failed}]
-        if full and ksites:
-            soon, kerrs, kbase = scan_kobis(st, ksites, today)
-            if soon is not None:
-                sent += notify_kobis(st, soon, kerrs, kbase, targets)
+        if do_kobis:
+            ksites = {n for n in ok_sites if n not in {no for no, _ in failed}}
+            soon, kerrs, kbase = scan_kobis(st, kresults, ksites)
+            sent += notify_kobis(st, soon, kerrs, kbase, targets)
     except Exception as e:  # KOBIS 쪽 문제로 CGV 알림 상태 저장이 막히면 안 됨
         print(f"[KOBIS 오류] {e}")
     save_state(st)
