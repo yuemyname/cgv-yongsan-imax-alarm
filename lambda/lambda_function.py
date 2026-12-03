@@ -6,7 +6,8 @@ CGV 서울 IMAX 예매 오픈 알리미 - AWS Lambda (서울 리전) 버전, 구
      기본: 매분 모든 날짜 확인 (극장들은 동시에 조회)
      FULL_SCAN_SEC 를 주면: 그 간격으로만 전체 조회, 나머지는 새 날짜 + IMAX 없는 날짜만 (빠른 조회)
      (실행이 겹치면 건너뜀, 연속 실패 시 조회 간격을 2,4,8..최대 30분으로 늘림)
-     CGV 요청이 실패하면 관리자에게 바로 알림 (어느 극장, 어느 API, HTTP 코드). 같은 오류는
+     CGV 요청이 실패하면 관리자에게 알림 (어느 극장, 어느 API, HTTP 코드). 일부 극장의 500/타임아웃은
+     3분 연속일 때만, 429/403 등은 바로. 같은 오류는
      정상화될 때까지 한 번만 알리고, 정상화되면 복구 알림. 로그에는 "[API 오류]" 로 남김
      극장 날짜 목록에 새 예매 날짜가 생기면 그 극장 구독자에게 알림 (IMAX 회차 유무 표시)
      구독자가 고른 영화만 알림. 단, 극장에 처음 IMAX 예매가 열린 영화는 영화 선택과 상관없이 알림
@@ -84,6 +85,8 @@ HEADERS = {
     "Referer": BOOKING_URL,
 }
 REQUEST_GAP_SEC = 0.3
+PRIO_TIMEOUT_SEC = 6  # 우선 감시(ByMov)는 CGV 쪽이 느릴 때가 있어서 짧게. 실패해도 다음 분에 다시 봄
+TRANSIENT_ALERT_RUNS = 3  # 500/타임아웃 같은 일시적 오류는 이만큼 연속일 때만 관리자 알림
 MAX_BACKOFF_MIN = 30
 LOCK_KEY = "scan.lock"
 LOCK_TTL_SEC = 150  # 이보다 오래된 잠금은 비정상 종료로 보고 무시
@@ -565,11 +568,11 @@ class ApiError(Exception):
         return f"{self.api} ({what}) -> {code} {self.reason}".strip()
 
 
-def get_json(path, **params):
+def get_json(path, _timeout=15, **params):
     url = f"{BASE}/{path}?" + urllib.parse.urlencode({"coCd": CO_CD, **params})
     req = urllib.request.Request(url, headers=HEADERS)
     try:
-        with urllib.request.urlopen(req, timeout=15) as res:
+        with urllib.request.urlopen(req, timeout=_timeout) as res:
             raw = res.read()
     except urllib.error.HTTPError as e:
         try:
@@ -647,10 +650,11 @@ def priority_dates(site_no, today):
         time.sleep(REQUEST_GAP_SEC)
         try:
             if mov in ALL_FORMAT_MOVIES:  # 모든 상영관: 형식 필터 없이 상영 날짜 전체
-                rows = get_json("searchSiteScnscYmdListByMov", siteNo=site_no, movNo=mov)
+                rows = get_json("searchSiteScnscYmdListByMov", _timeout=PRIO_TIMEOUT_SEC,
+                                siteNo=site_no, movNo=mov)
             else:
-                rows = get_json("searchSiteScnscYmdListByMov", siteNo=site_no, movNo=mov,
-                                div="CUST_EXPO_MOVTYP_CD", attrCd="04")
+                rows = get_json("searchSiteScnscYmdListByMov", _timeout=PRIO_TIMEOUT_SEC,
+                                siteNo=site_no, movNo=mov, div="CUST_EXPO_MOVTYP_CD", attrCd="04")
             now[mov] = {r["scnYmd"] for r in rows if r.get("scnYmd", "") >= today}
         except Exception as e:  # 우선 감시가 실패해도 극장 조회는 계속
             errs.append(e)
@@ -661,19 +665,8 @@ def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None):
     """skip_dates 에 있는 날짜는 건너뜀. 단 우선 감시 영화의 새 IMAX 날짜는 항상 조회.
     (찾은 회차, 확인한 날짜, IMAX가 있는 날짜, 우선 영화 IMAX 날짜, 우선 영화 새 날짜, 우선 감시 오류) 반환"""
     found, imax_dates, real_imax = {}, set(), set()  # imax_dates: 알릴 회차가 있는 날짜 (빠른 조회 건너뛰기용)
-    dates = [d["scnYmd"] for d in get_json("searchSiteScnscYmdListBySite", siteNo=site_no)
-             if d["scnYmd"] >= today]
-    prio_now, prio_errs = priority_dates(site_no, today)
-    prio_new = {}
-    for mov, ds in prio_now.items():
-        if prio_prev is None or mov not in prio_prev:
-            continue  # 처음 감시하는 영화/극장: 기준선만 저장
-        added = ds - set(prio_prev[mov])
-        if added:
-            prio_new[mov] = added
-    force = set().union(*prio_new.values()) if prio_new else set()
-    checked = sorted({d for d in dates if d not in skip_dates} | force)
-    for ymd in checked:
+
+    def fetch_day(ymd):
         time.sleep(REQUEST_GAP_SEC)
         for s in get_json("searchMovScnInfo", siteNo=site_no, scnYmd=ymd, rtctlScopCd="08"):
             if is_target(s, movie_kw, site_no):
@@ -682,6 +675,27 @@ def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None):
                     imax_dates.add(ymd)
                 if is_imax(s):
                     real_imax.add(ymd)
+
+    # 우선 감시(ByMov)는 별도 스레드에서 동시에: CGV 쪽에서 느려도 날짜 조회가 기다리지 않음
+    prio_pool = ThreadPoolExecutor(max_workers=1)
+    prio_future = prio_pool.submit(priority_dates, site_no, today)
+    prio_pool.shutdown(wait=False)
+    dates = [d["scnYmd"] for d in get_json("searchSiteScnscYmdListBySite", siteNo=site_no)
+             if d["scnYmd"] >= today]
+    checked = sorted(d for d in dates if d not in skip_dates)
+    for ymd in checked:
+        fetch_day(ymd)
+    prio_now, prio_errs = prio_future.result()
+    prio_new = {}
+    for mov, ds in prio_now.items():
+        if prio_prev is None or mov not in prio_prev:
+            continue  # 처음 감시하는 영화/극장: 기준선만 저장
+        added = ds - set(prio_prev[mov])
+        if added:
+            prio_new[mov] = added
+    force = set().union(*prio_new.values()) if prio_new else set()
+    for ymd in sorted(force - set(checked)):  # 우선 영화의 새 날짜는 건너뛴 날이어도 바로 조회
+        fetch_day(ymd)
     return found, set(dates), imax_dates, prio_now, prio_new, prio_errs, real_imax
 
 
@@ -921,7 +935,7 @@ def load_state():
     if not data:
         return {"seen": set(), "tracked": set(), "failures": 0, "imax_dates": {}, "full_at": 0,
                 "known": {}, "alerted": None, "open_dates": {}, "prio": {},
-                "kobis": {}, "kobis_at": 0, "kobis_alerted": None, "fmt_tracked": set()}
+                "kobis": {}, "kobis_at": 0, "kobis_alerted": None, "fmt_tracked": set(), "transient": 0}
     st = {"seen": set(data.get("seen", [])), "failures": int(data.get("failures", 0)),
           "tracked": set(data.get("tracked", [])),
           "imax_dates": {k: set(v) for k, v in (data.get("imax_dates") or {}).items()},
@@ -940,7 +954,8 @@ def load_state():
           "kobis_at": float(data.get("kobis_at", 0)),
           "kobis_alerted": data.get("kobis_alerted"),
           # 기준선을 잡은 '극장:형식' (형식 채널을 새로 켜면 기존 회차는 알리지 않고 기준선만)
-          "fmt_tracked": set(data.get("fmt_tracked") or [])}
+          "fmt_tracked": set(data.get("fmt_tracked") or []),
+          "transient": int(data.get("transient", 0))}  # 일시적 오류 연속 횟수
     if data.get("v") == 2:  # 서울 5곳 전체를 추적하던 이전 버전
         st["tracked"] = set(SEOUL_IMAX)
     elif data.get("v") not in (3, STATE_VERSION):  # 그보다 오래된 형식은 처음부터
@@ -970,6 +985,7 @@ def save_state(st):
                   for k, v in st["kobis"].items() if k in SEOUL_IMAX},  # 구독자 없는 극장도 KOBIS는 봄
         "kobis_at": st["kobis_at"],
         "kobis_alerted": st.get("kobis_alerted"),
+        "transient": st.get("transient", 0),
         "fmt_tracked": sorted(p for p in st["fmt_tracked"]
                               if p.split(":")[1] in EXTRA_FORMATS.get(p.split(":")[0], ())),
         "updated": now_kst().isoformat(timespec="seconds"),
@@ -1053,13 +1069,28 @@ def backoff_skip(failures):
     return minute % every != 0
 
 
+def is_transient(e):
+    """CGV 쪽 일시적 오류: 5xx, 타임아웃/연결 실패. (429/403/차단 페이지는 아님)"""
+    status = getattr(e, "status", None)
+    return isinstance(e, ApiError) and (status is None or status >= 500)
+
+
 def notify_errors(st, failed, all_failed):
-    """CGV 요청 실패를 관리자에게 바로 알림. 같은 오류는 정상화될 때까지 한 번만, 정상화되면 복구 알림"""
+    """CGV 요청 실패를 관리자에게 알림. 같은 오류는 정상화될 때까지 한 번만, 정상화되면 복구 알림.
+    일부 극장만 500/타임아웃이면 TRANSIENT_ALERT_RUNS 번 연속일 때만 알림 (CGV 서버가 잠깐 느린 경우)"""
     if not failed:
+        st["transient"] = 0
         if st.get("alerted"):
             admin_notify("✅ CGV 조회가 다시 정상이에요")
             st["alerted"] = None
         return
+    if not all_failed and all(is_transient(e) for _, e in failed):
+        st["transient"] = st.get("transient", 0) + 1
+        if st["transient"] < TRANSIENT_ALERT_RUNS and not st.get("alerted"):
+            print(f"[일시적 오류 {st['transient']}/{TRANSIENT_ALERT_RUNS}회] 아직 알리지 않음")
+            return
+    else:
+        st["transient"] = 0
     sig = sorted(f"{no}|{getattr(e, 'api', type(e).__name__)}|{getattr(e, 'status', '')}"
                  for no, e in failed)
     if sig == st.get("alerted"):
@@ -1256,7 +1287,8 @@ def _run_scan():
     if full:  # 전체 날짜를 본 극장은 형식 채널 기준선 완료 -> 다음부터 새 회차 알림
         for no in ok_sites - {no for no, _ in failed}:
             st["fmt_tracked"] |= {f"{no}:{f}" for f in EXTRA_FORMATS.get(no, ())}
-    if full and not errors:
+    # 우선 감시(ByMov) 실패는 날짜 조회와 별개라 전체 조회 완료로 봄 (실패할 때마다 매분 전체 조회가 되지 않게)
+    if full and ok_sites >= set(needed):
         st["full_at"] = time.time()
     # 이번에 실패한 극장은 추적 상태를 유지 (다음 성공 때 놓친 회차를 알림)
     st["tracked"] = ok_sites | (st["tracked"] & set(needed))
