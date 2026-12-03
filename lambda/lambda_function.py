@@ -85,6 +85,7 @@ HEADERS = {
     "Referer": BOOKING_URL,
 }
 REQUEST_GAP_SEC = 0.3
+SEND_WORKERS = 10  # 알림 동시 전송 수 (텔레그램 봇 전체 제한 초당 30통 안쪽)
 PRIO_TIMEOUT_SEC = 6  # 우선 감시(ByMov)는 CGV 쪽이 느릴 때가 있어서 짧게. 실패해도 다음 분에 다시 봄
 TRANSIENT_ALERT_RUNS = 3  # 500/타임아웃 같은 일시적 오류는 이만큼 연속일 때만 관리자 알림
 MAX_BACKOFF_MIN = 30
@@ -234,6 +235,15 @@ def send(chat_id, text, **extra):
         print(f"-> {chat_id}: {text[:200]}")
     return tg("sendMessage", chat_id=chat_id, text=text[:4000],
               disable_web_page_preview=True, **extra)
+
+
+def _try(fn, *args):
+    """fn 실행. 성공하면 None, 실패하면 예외 객체 (동시 전송 결과 모으기용)"""
+    try:
+        fn(*args)
+        return None
+    except Exception as e:
+        return e
 
 
 def admin_notify(text, **extra):
@@ -1236,6 +1246,7 @@ def _run_scan():
     sent = 0
     blocked = []
     if new or new_dates:
+        jobs = []  # (받는 곳, 채널 여부, 글, 추가 옵션) - 다 만든 뒤 한꺼번에 동시 전송
         for chat_id, u in targets.items():
             movies = u.get("movies")  # None = 전체 영화
             is_channel = u.get("channel", False)
@@ -1260,26 +1271,34 @@ def _run_scan():
                     extra["reply_markup"] = {"inline_keyboard": [
                         [{"text": f"➕ {name} 알림 받기"[:60], "callback_data": f"am:{no}"[:64]}]
                         for no, name in sorted(add.items(), key=lambda x: x[1])[:8]]}
-            try:
-                foot = {"footer": ""} if is_channel else {}  # 채널은 /settings 안내 없이
-                if fmt:
-                    foot["fmt"] = fmt
-                if mine and my_dates:
-                    text = build_date_alert(my_dates, footer=False) + "\n\n" + build_alert(mine, firsts, **foot)
-                elif mine:
-                    text = build_alert(mine, firsts, **foot)
-                else:
-                    text = build_date_alert(my_dates)
-                send(chat_id, text, parse_mode="HTML", **extra)
-                sent += 1
-            except TelegramError as e:
-                print(f"{chat_id} 전송 실패: {e}")
-                if e.code == 403 and not is_channel:  # 봇을 차단하거나 대화를 삭제한 사용자
-                    blocked.append(chat_id)
-                elif is_channel:
-                    admin_notify(f"{ICON_WARN} 채널 {chat_id} 전송 실패: {e}\n봇이 채널 관리자인지 확인해 주세요.")
-            except Exception as e:
-                print(f"{chat_id} 전송 실패: {e}")
+            foot = {"footer": ""} if is_channel else {}  # 채널은 /settings 안내 없이
+            if fmt:
+                foot["fmt"] = fmt
+            if mine and my_dates:
+                text = build_date_alert(my_dates, footer=False) + "\n\n" + build_alert(mine, firsts, **foot)
+            elif mine:
+                text = build_alert(mine, firsts, **foot)
+            else:
+                text = build_date_alert(my_dates)
+            jobs.append((chat_id, is_channel, text, extra))
+
+        # 받는 곳마다 차례로 보내면 한 통에 1초 넘게 걸려 뒤로 갈수록 늦어짐 -> 동시에 전송
+        def deliver(job):
+            chat_id, _, text, extra = job
+            send(chat_id, text, parse_mode="HTML", **extra)
+
+        if jobs:
+            with ThreadPoolExecutor(max_workers=min(len(jobs), SEND_WORKERS)) as pool:
+                results = list(zip(jobs, pool.map(lambda j: _try(deliver, j), jobs)))
+            for (chat_id, is_channel, _, _), err in results:
+                if err is None:
+                    sent += 1
+                    continue
+                print(f"{chat_id} 전송 실패: {err}")
+                if isinstance(err, TelegramError) and err.code == 403 and not is_channel:
+                    blocked.append(chat_id)  # 봇을 차단하거나 대화를 삭제한 사용자
+                elif isinstance(err, TelegramError) and is_channel:
+                    admin_notify(f"{ICON_WARN} 채널 {chat_id} 전송 실패: {err}\n봇이 채널 관리자인지 확인해 주세요.")
     if blocked:
         update_subs(lambda s: [s.pop(c, None) for c in blocked])
 
