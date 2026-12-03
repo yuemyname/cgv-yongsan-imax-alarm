@@ -44,6 +44,7 @@ from html.parser import HTMLParser
 import re
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -235,6 +236,51 @@ def send(chat_id, text, **extra):
         print(f"-> {chat_id}: {text[:200]}")
     return tg("sendMessage", chat_id=chat_id, text=text[:4000],
               disable_web_page_preview=True, **extra)
+
+
+def build_jobs(targets, new, new_dates, firsts):
+    """새 회차 {key: 회차} / 새 날짜 {극장: {날짜: IMAX 여부}} -> 받는 곳별 [(받는 곳, 채널 여부, 글, 추가 옵션)]"""
+    jobs = []
+    for chat_id, u in targets.items():
+        movies = u.get("movies")  # None = 전체 영화
+        is_channel = u.get("channel", False)
+        fmt = u.get("format")  # 형식 채널 (4DX/SCREENX)
+        if fmt:
+            mine = [(key_site(k), s) for k, s in new.items()
+                    if key_site(k) in u["sites"] and show_format(s) == fmt]
+            my_dates = {}
+        else:
+            mine = [(key_site(k), s) for k, s in new.items()
+                    if key_site(k) in u.get("sites", []) and is_base(s)
+                    and (movies is None or mov_no(s) in movies or (key_site(k), mov_no(s)) in firsts)
+                    and (not is_channel or CHANNEL_ALL_FORMAT or is_imax(s))]
+            my_dates = ({no: d for no, d in new_dates.items() if no in u.get("sites", []) and d}
+                        if (not is_channel or CHANNEL_DATES) else {})
+        if not mine and not my_dates:
+            continue
+        extra = {}
+        if movies is not None:  # 고르지 않은 첫 오픈 영화는 바로 추가할 수 있게 버튼
+            add = {mov_no(s): mov_name(s) for site_no, s in mine if mov_no(s) not in movies}
+            if add:
+                extra["reply_markup"] = {"inline_keyboard": [
+                    [{"text": f"➕ {name} 알림 받기"[:60], "callback_data": f"am:{no}"[:64]}]
+                    for no, name in sorted(add.items(), key=lambda x: x[1])[:8]]}
+        foot = {"footer": ""} if is_channel else {}  # 채널은 /settings 안내 없이
+        if fmt:
+            foot["fmt"] = fmt
+        if mine and my_dates:
+            text = build_date_alert(my_dates, footer=False) + "\n\n" + build_alert(mine, firsts, **foot)
+        elif mine:
+            text = build_alert(mine, firsts, **foot)
+        else:
+            text = build_date_alert(my_dates)
+        jobs.append((chat_id, is_channel, text, extra))
+    return jobs
+
+
+def deliver_job(job):
+    chat_id, _, text, extra = job
+    send(chat_id, text, parse_mode="HTML", **extra)
 
 
 def _try(fn, *args):
@@ -671,20 +717,27 @@ def priority_dates(site_no, today):
     return now, errs
 
 
-def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None):
+def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None, prev_dates=None, on_day=None):
     """skip_dates 에 있는 날짜는 건너뜀. 단 우선 감시 영화의 새 IMAX 날짜는 항상 조회.
     (찾은 회차, 확인한 날짜, IMAX가 있는 날짜, 우선 영화 IMAX 날짜, 우선 영화 새 날짜, 우선 감시 오류) 반환"""
     found, imax_dates, real_imax = {}, set(), set()  # imax_dates: 알릴 회차가 있는 날짜 (빠른 조회 건너뛰기용)
 
     def fetch_day(ymd):
         time.sleep(REQUEST_GAP_SEC)
+        day = {}
         for s in get_json("searchMovScnInfo", siteNo=site_no, scnYmd=ymd, rtctlScopCd="08"):
             if is_target(s, movie_kw, site_no):
-                found[show_key(site_no, s)] = s
+                day[show_key(site_no, s)] = s
                 if is_base(s):  # 4DX/SCREENX 는 건너뛰기 기준에 넣지 않음 (IMAX 감지 속도 유지)
                     imax_dates.add(ymd)
                 if is_imax(s):
                     real_imax.add(ymd)
+        found.update(day)
+        if on_day:  # 날짜 하나 끝날 때마다 바로 알림 판단/전송 (조회 전체가 끝나길 기다리지 않음)
+            try:
+                on_day(site_no, ymd, day)
+            except Exception as e:
+                print(f"[즉시 알림 오류] {SEOUL_IMAX[site_no]} {ymd} | {type(e).__name__}: {e}")
 
     # 우선 감시(ByMov)는 별도 스레드에서 동시에: CGV 쪽에서 느려도 날짜 조회가 기다리지 않음
     prio_pool = ThreadPoolExecutor(max_workers=1)
@@ -692,7 +745,9 @@ def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None):
     prio_pool.shutdown(wait=False)
     dates = [d["scnYmd"] for d in get_json("searchSiteScnscYmdListBySite", siteNo=site_no)
              if d["scnYmd"] >= today]
-    checked = sorted(d for d in dates if d not in skip_dates)
+    # 새로 열린 날짜를 맨 먼저 조회 (예매 오픈을 가장 빨리 알리려고)
+    checked = sorted((d for d in dates if d not in skip_dates),
+                     key=lambda d: (prev_dates is not None and d in prev_dates, d))
     for ymd in checked:
         fetch_day(ymd)
     prio_now, prio_errs = prio_future.result()
@@ -1177,8 +1232,49 @@ def _run_scan():
     do_kobis = kobis_due(st, full)
     # CGV 알림은 KOBIS를 기다리지 않음: CGV 결과를 먼저 처리/전송하고 KOBIS 결과는 맨 끝에서 받음
     others = [n for n in KOBIS_THEA if n not in needed] if do_kobis else []  # 구독자 없는 극장 (KOBIS만)
+
+    # 날짜 하나 조회가 끝날 때마다 바로 알림 (극장 스레드에서 호출됨 -> lock)
+    tracked0 = set(st["tracked"])
+    prev_open = {no: (set(st["open_dates"][no]) if no in st["open_dates"] else None) for no in needed}
+    early = {"keys": set(), "dates": {}}  # 즉시 전송으로 이미 알린 회차 / 새 날짜
+    send_pool = ThreadPoolExecutor(max_workers=SEND_WORKERS)
+    send_futures = []
+    lock = threading.Lock()
+
+    def on_day(no, ymd, day):
+        if no not in tracked0:
+            return  # 새로 추적하는 극장은 기준선만
+        with lock:
+            new_day = {k: x for k, x in day.items() if k not in st["seen"] and k not in early["keys"]
+                       and (fmt_pair(no, x) is None or fmt_pair(no, x) in st["fmt_tracked"])}
+            is_new_date = (prev_open.get(no) is not None and ymd not in prev_open[no]
+                           and ymd not in early["dates"].get(no, set()))
+            if not new_day and not is_new_date:
+                return
+            firsts_day = set()
+            by_mov = st["known"].get(no)
+            for x in new_day.values():
+                if is_base(x) and by_mov is not None and mov_no(x) not in by_mov:
+                    firsts_day.add((no, mov_no(x)))
+            for x in new_day.values():  # 첫 오픈 판단 기록 (마지막 단계에서 다시 첫 오픈으로 보지 않게)
+                if is_base(x) and by_mov is not None:
+                    entry = by_mov.setdefault(mov_no(x), [mov_name(x), x["scnYmd"]])
+                    entry[1] = max(entry[1], x["scnYmd"])
+            early["keys"] |= set(new_day)
+            dates = {}
+            if is_new_date:
+                early["dates"].setdefault(no, set()).add(ymd)
+                dates = {no: {ymd: any(is_imax(x) for x in day.values())}}
+            jobs = build_jobs(targets, new_day, dates, firsts_day)
+            for job in jobs:
+                send_futures.append((job, send_pool.submit(_try, deliver_job, job)))
+        if jobs:
+            print(f"[즉시 알림] {SEOUL_IMAX[no]} {fmt_date(ymd)}: 새 회차 {len(new_day)}"
+                  f"{', 새 날짜' if is_new_date else ''} -> {len(jobs)}곳")
+
     pool = ThreadPoolExecutor(max_workers=len(needed) + (len(KOBIS_THEA) + len(others) if do_kobis else 0))
-    futures = {no: pool.submit(scan_site, no, today, movie_kw, skips[no], st["prio"].get(no))
+    futures = {no: pool.submit(scan_site, no, today, movie_kw, skips[no], st["prio"].get(no),
+                               prev_open[no], on_day)
                for no in needed}
     kfutures = {no: pool.submit(kobis_site, no, today) for no in KOBIS_THEA} if do_kobis else {}
     ofutures = {no: pool.submit(kobis_cgv_site, no, today) for no in others}
@@ -1214,6 +1310,7 @@ def _run_scan():
             print(f"[API 오류] {SEOUL_IMAX[no]} | {e}")
 
     if not ok_sites:
+        send_pool.shutdown(wait=True)
         st["failures"] += 1
         notify_errors(st, failed, all_failed=True)
         st["tracked"] &= set(needed)
@@ -1243,62 +1340,27 @@ def _run_scan():
         entry[0] = mov_name(s)
         entry[1] = max(entry[1], s["scnYmd"])
 
-    sent = 0
-    blocked = []
+    # 날짜별로 이미 보낸 것 빼고 남은 것 (보통은 즉시 전송에서 다 나가고 여기는 비어 있음)
+    new_total, dates_total = len(new), sum(len(v) for v in new_dates.values())
+    new = {k: v for k, v in new.items() if k not in early["keys"]}
+    new_dates = {no: {d: v for d, v in ds.items() if d not in early["dates"].get(no, set())}
+                 for no, ds in new_dates.items()}
+    new_dates = {no: ds for no, ds in new_dates.items() if ds}
     if new or new_dates:
-        jobs = []  # (받는 곳, 채널 여부, 글, 추가 옵션) - 다 만든 뒤 한꺼번에 동시 전송
-        for chat_id, u in targets.items():
-            movies = u.get("movies")  # None = 전체 영화
-            is_channel = u.get("channel", False)
-            fmt = u.get("format")  # 형식 채널 (4DX/SCREENX)
-            if fmt:
-                mine = [(key_site(k), s) for k, s in new.items()
-                        if key_site(k) in u["sites"] and show_format(s) == fmt]
-                my_dates = {}
-            else:
-                mine = [(key_site(k), s) for k, s in new.items()
-                        if key_site(k) in u.get("sites", []) and is_base(s)
-                        and (movies is None or mov_no(s) in movies or (key_site(k), mov_no(s)) in firsts)
-                        and (not is_channel or CHANNEL_ALL_FORMAT or is_imax(s))]
-                my_dates = ({no: d for no, d in new_dates.items() if no in u.get("sites", [])}
-                            if (not is_channel or CHANNEL_DATES) else {})
-            if not mine and not my_dates:
-                continue
-            extra = {}
-            if movies is not None:  # 고르지 않은 첫 오픈 영화는 바로 추가할 수 있게 버튼
-                add = {mov_no(s): mov_name(s) for site_no, s in mine if mov_no(s) not in movies}
-                if add:
-                    extra["reply_markup"] = {"inline_keyboard": [
-                        [{"text": f"➕ {name} 알림 받기"[:60], "callback_data": f"am:{no}"[:64]}]
-                        for no, name in sorted(add.items(), key=lambda x: x[1])[:8]]}
-            foot = {"footer": ""} if is_channel else {}  # 채널은 /settings 안내 없이
-            if fmt:
-                foot["fmt"] = fmt
-            if mine and my_dates:
-                text = build_date_alert(my_dates, footer=False) + "\n\n" + build_alert(mine, firsts, **foot)
-            elif mine:
-                text = build_alert(mine, firsts, **foot)
-            else:
-                text = build_date_alert(my_dates)
-            jobs.append((chat_id, is_channel, text, extra))
-
-        # 받는 곳마다 차례로 보내면 한 통에 1초 넘게 걸려 뒤로 갈수록 늦어짐 -> 동시에 전송
-        def deliver(job):
-            chat_id, _, text, extra = job
-            send(chat_id, text, parse_mode="HTML", **extra)
-
-        if jobs:
-            with ThreadPoolExecutor(max_workers=min(len(jobs), SEND_WORKERS)) as pool:
-                results = list(zip(jobs, pool.map(lambda j: _try(deliver, j), jobs)))
-            for (chat_id, is_channel, _, _), err in results:
-                if err is None:
-                    sent += 1
-                    continue
-                print(f"{chat_id} 전송 실패: {err}")
-                if isinstance(err, TelegramError) and err.code == 403 and not is_channel:
-                    blocked.append(chat_id)  # 봇을 차단하거나 대화를 삭제한 사용자
-                elif isinstance(err, TelegramError) and is_channel:
-                    admin_notify(f"{ICON_WARN} 채널 {chat_id} 전송 실패: {err}\n봇이 채널 관리자인지 확인해 주세요.")
+        for job in build_jobs(targets, new, new_dates, firsts):
+            send_futures.append((job, send_pool.submit(_try, deliver_job, job)))
+    sent, blocked = 0, []
+    for (chat_id, is_channel, _, _), fu in send_futures:  # 즉시 전송 + 마지막 전송 결과 모으기
+        err = fu.result()
+        if err is None:
+            sent += 1
+            continue
+        print(f"{chat_id} 전송 실패: {err}")
+        if isinstance(err, TelegramError) and err.code == 403 and not is_channel:
+            blocked.append(chat_id)  # 봇을 차단하거나 대화를 삭제한 사용자
+        elif isinstance(err, TelegramError) and is_channel:
+            admin_notify(f"{ICON_WARN} 채널 {chat_id} 전송 실패: {err}\n봇이 채널 관리자인지 확인해 주세요.")
+    send_pool.shutdown(wait=False)
     if blocked:
         update_subs(lambda s: [s.pop(c, None) for c in blocked])
 
@@ -1332,8 +1394,8 @@ def _run_scan():
     save_state(st)
 
     result = (f"{'full' if full else 'quick'}: subs {len(subs)}, sites {len(needed)}, "
-              f"imax {len(found)}, new {len(new)}, "
-              f"dates {sum(len(v) for v in new_dates.values())}, prio {prio_hits}, "
+              f"imax {len(found)}, new {new_total}, "
+              f"dates {dates_total}, prio {prio_hits}, "
               f"first {sorted(no for _, no in firsts)}, "
               f"sent {sent}, baselined {sorted(newly_tracked)}")
     if soon is not None:
