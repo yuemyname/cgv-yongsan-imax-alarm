@@ -90,7 +90,13 @@ HEADERS = {
     "Referer": BOOKING_URL,
 }
 REQUEST_GAP_SEC = 0.3
-SEND_WORKERS = 10  # 알림 동시 전송 수 (텔레그램 봇 전체 제한 초당 30통 안쪽)
+SEND_WORKERS = 20  # 알림 동시 전송 수
+SEND_RATE_PER_SEC = 25  # 텔레그램 봇 전체 제한(초당 약 30통) 아래로 전송 속도 제한
+TG_INLINE_WAIT_SEC = 3  # 429 retry_after 가 이 이하면 그 자리에서 기다렸다 한 번 더 보냄, 길면 재전송 대기열로
+OUTBOX_KEY = "cgv-outbox.json"  # 실패한 알림 재전송 대기열 (S3)
+OUTBOX_MAX_ATTEMPTS = 10
+OUTBOX_TTL_SEC = 6 * 3600  # 이보다 오래된 알림은 포기 (예매 오픈 알림이라 늦으면 의미가 줄어듦)
+OUTBOX_PER_RUN = 200  # 한 번 실행에서 재전송할 최대 개수 (실행 시간 제한)
 PRIO_TIMEOUT_SEC = 6  # 우선 감시(ByMov)는 CGV 쪽이 느릴 때가 있어서 짧게. 실패해도 다음 분에 다시 봄
 TRANSIENT_ALERT_RUNS = 3  # 500/타임아웃 같은 일시적 오류는 이만큼 연속일 때만 관리자 알림
 MAX_BACKOFF_MIN = 30
@@ -209,12 +215,32 @@ def movie_names(movies):
 
 # ───────────────────────── 텔레그램 ─────────────────────────
 class TelegramError(Exception):
-    def __init__(self, code, desc):
+    def __init__(self, code, desc, retry_after=None):
         super().__init__(f"{code} {desc}")
-        self.code, self.desc = code, desc
+        self.code, self.desc, self.retry_after = code, desc, retry_after
 
 
-def tg(method, **params):
+class RateLimiter:
+    """여러 스레드가 나눠 쓰는 초당 전송 수 제한 (일정 간격으로 하나씩 통과)"""
+
+    def __init__(self, per_sec):
+        self.gap = 1.0 / per_sec
+        self.next = 0.0
+        self.lock = threading.Lock()
+
+    def wait(self):
+        with self.lock:
+            now = time.monotonic()
+            at = max(now, self.next)
+            self.next = at + self.gap
+        if at > now:
+            time.sleep(at - now)
+
+
+_send_limiter = RateLimiter(SEND_RATE_PER_SEC)
+
+
+def _tg_once(method, params):
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     req = urllib.request.Request(
         f"https://api.telegram.org/bot{token}/{method}",
@@ -224,11 +250,107 @@ def tg(method, **params):
         with urllib.request.urlopen(req, timeout=15) as res:
             return json.load(res)
     except urllib.error.HTTPError as e:
+        desc, retry = "", None
         try:
-            desc = json.load(e).get("description", "")
+            body = json.load(e)
+            desc = body.get("description", "")
+            retry = (body.get("parameters") or {}).get("retry_after")
         except Exception:
-            desc = ""
-        raise TelegramError(e.code, desc) from None
+            pass
+        raise TelegramError(e.code, desc, retry) from None
+
+
+def tg(method, **params):
+    """텔레그램 API 호출. 초당 전송 수를 제한하고, 429 는 retry_after 가 짧으면 기다렸다 한 번 더"""
+    if method == "sendMessage":
+        _send_limiter.wait()
+    try:
+        return _tg_once(method, params)
+    except TelegramError as e:
+        if e.code == 429 and e.retry_after is not None and e.retry_after <= TG_INLINE_WAIT_SEC:
+            print(f"텔레그램 429 ({params.get('chat_id')}): {e.retry_after}초 기다렸다 다시 보냄")
+            time.sleep(e.retry_after + 0.2)
+            return _tg_once(method, params)
+        raise
+
+
+def retryable(err):
+    """다시 보내면 될 실패: 텔레그램 429/5xx, 연결 실패·타임아웃. (403 차단, 400 잘못된 요청 등은 아님)"""
+    if isinstance(err, TelegramError):
+        return err.code == 429 or err.code >= 500
+    return isinstance(err, (urllib.error.URLError, TimeoutError, OSError))
+
+
+def outbox_delay(attempts, err=None):
+    """재전송 간격: 30초, 1분, 2분 … 최대 10분 (429 면 retry_after 이상)"""
+    delay = min(30 * 2 ** max(0, attempts - 1), 600)
+    retry = getattr(err, "retry_after", None)
+    return max(delay, (retry or 0) + 1)
+
+
+_outbox_new = []  # 이번 실행에서 재전송 대기열에 넣을 알림 (run_scan 끝에서 저장)
+
+
+def queue_retry(job, err):
+    chat_id, is_channel, text, extra = job
+    now = time.time()
+    _outbox_new.append({"chat": chat_id, "channel": is_channel, "text": text, "extra": extra,
+                        "attempts": 1, "created": now, "next_at": now + outbox_delay(1, err),
+                        "last_error": str(err)[:200]})
+    print(f"[재전송 대기] {chat_id}: {err}")
+
+
+def process_outbox():
+    """재전송 대기열 처리 (스캔 잠금 안에서). 이번 실행에서 새로 생긴 실패도 여기서 저장"""
+    data, _ = s3_get(OUTBOX_KEY)
+    items = (data or {}).get("items", []) if isinstance(data, dict) else []
+    changed = bool(_outbox_new)
+    items += _outbox_new
+    _outbox_new.clear()
+    if not items:
+        return None
+    now = time.time()
+    due = [it for it in items if it["next_at"] <= now][:OUTBOX_PER_RUN]
+    keep = [it for it in items if it not in due]
+    sent = dropped = 0
+    channel_drops, blocked = [], []
+    if due:
+        changed = True
+        with ThreadPoolExecutor(max_workers=min(len(due), SEND_WORKERS)) as pool:
+            errs = list(pool.map(lambda it: _try(deliver_job, (it["chat"], it["channel"], it["text"],
+                                                              it.get("extra") or {})), due))
+        for it, err in zip(due, errs):
+            if err is None:
+                sent += 1
+                continue
+            it["attempts"] += 1
+            it["last_error"] = str(err)[:200]
+            too_old = now - it["created"] > OUTBOX_TTL_SEC
+            if retryable(err) and it["attempts"] <= OUTBOX_MAX_ATTEMPTS and not too_old:
+                it["next_at"] = time.time() + outbox_delay(it["attempts"], err)
+                keep.append(it)
+                continue
+            dropped += 1
+            print(f"[재전송 포기] {it['chat']} ({it['attempts'] - 1}번 시도): {err}")
+            if it["channel"]:
+                channel_drops.append(f"{it['chat']}: {err}")
+            elif isinstance(err, TelegramError) and err.code == 403:
+                blocked.append(it["chat"])
+    expired = [it for it in keep if now - it["created"] > OUTBOX_TTL_SEC]
+    if expired:
+        changed = True
+        dropped += len(expired)
+        channel_drops += [f"{it['chat']}: {it.get('last_error', '')} (시간 초과)" for it in expired if it["channel"]]
+        keep = [it for it in keep if it not in expired]
+    if changed:
+        s3_put(OUTBOX_KEY, {"items": keep})
+    if blocked:
+        update_subs(lambda s: [s.pop(c, None) for c in blocked])
+    if channel_drops:
+        admin_notify(f"{ICON_WARN} 채널 알림을 끝내 못 보냈어요\n" + "\n".join(f"• {x}"[:300] for x in channel_drops[:10]))
+    summary = f"outbox: sent {sent}, waiting {len(keep)}, dropped {dropped}"
+    print(summary)
+    return summary
 
 
 def send(chat_id, text, **extra):
@@ -286,6 +408,8 @@ def build_jobs(targets, new, new_dates, firsts):
         else:
             text = build_date_alert(my_dates)
         jobs.append((chat_id, is_channel, text, extra))
+    admin = str(os.getenv("TELEGRAM_CHAT_ID", ""))
+    jobs.sort(key=lambda j: (str(j[0]) != admin, not j[1]))  # 관리자 -> 채널 -> 구독자 순으로 전송 시작
     return jobs
 
 
@@ -1232,8 +1356,16 @@ def run_scan(light=False):
     if not acquire_lock():
         return "skip: previous run still in progress"
     try:
-        return _run_scan(light)
+        result = _run_scan(light)
+        try:
+            ob = process_outbox()
+            if ob:
+                result += f" | {ob}"
+        except Exception as e:  # 대기열 문제로 조회 결과가 사라지면 안 됨
+            print(f"[재전송 대기열 오류] {type(e).__name__}: {e}")
+        return result
     finally:
+        _outbox_new.clear()
         release_lock()
 
 
@@ -1406,15 +1538,18 @@ def _run_scan(light=False):
         for job in build_jobs(targets, new, new_dates, firsts):
             send_futures.append((job, send_pool.submit(_try, deliver_job, job)))
     sent, blocked = 0, []
-    for (chat_id, is_channel, _, _), fu in send_futures:  # 즉시 전송 + 마지막 전송 결과 모으기
+    for job, fu in send_futures:  # 즉시 전송 + 마지막 전송 결과 모으기
+        chat_id, is_channel = job[0], job[1]
         err = fu.result()
         if err is None:
             sent += 1
             continue
         print(f"{chat_id} 전송 실패: {err}")
-        if isinstance(err, TelegramError) and err.code == 403 and not is_channel:
+        if retryable(err):
+            queue_retry(job, err)  # 429/5xx/연결 실패 -> 재전송 대기열
+        elif isinstance(err, TelegramError) and err.code == 403 and not is_channel:
             blocked.append(chat_id)  # 봇을 차단하거나 대화를 삭제한 사용자
-        elif isinstance(err, TelegramError) and is_channel:
+        elif is_channel:
             admin_notify(f"{ICON_WARN} 채널 {chat_id} 전송 실패: {err}\n봇이 채널 관리자인지 확인해 주세요.")
     send_pool.shutdown(wait=False)
     if blocked:
