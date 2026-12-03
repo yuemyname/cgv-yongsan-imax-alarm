@@ -25,6 +25,10 @@ CGV 서울 IMAX 예매 오픈 알리미 - AWS Lambda (서울 리전) 버전, 구
   FULL_SCAN_SEC       전체 날짜 조회 간격(초). 기본 0 = 매번 전체 조회, 290 = 약 5분마다 (선택)
   FORMAT_CHANNELS     특별관 형식별 채널 "채널:형식[:극장+극장]" 쉼표 구분 (형식 4DX/SCREENX, 극장 기본 0013)
                       예) @yong4dx:4DX,@yongscreenx:SCREENX -> 용산 4DX/SCREENX 새 회차를 각 채널로 (선택)
+  PRIORITY_SITES      우선 감시할 극장 (쉼표 구분, 비우면 구독 극장 전체). 예) 0013 (선택)
+  LIGHT_CHECK_SECOND  매분 실행 뒤 그 분의 이 초에 LIGHT_SITES 만 한 번 더 확인 (새 날짜/우선 영화 새 날짜만).
+                      비우면 끔. 예) 32 (선택)
+  LIGHT_SITES         30초 추가 확인 극장 (기본 0013) (선택)
   KOBIS_SCAN_SEC      KOBIS 상영내역 확인 간격(초). 기본 1800, 0 = 끔 (선택)
   KOBIS_DAYS          KOBIS에서 오늘부터 며칠 뒤까지 볼지. 기본 35 (선택)
   KOBIS_NOTIFY        🔮 알림 받을 곳. admin(기본) = 관리자만, subs = 극장 구독자 + 채널 (선택)
@@ -36,7 +40,7 @@ S3 파일
 """
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import hashlib
 import hmac
 import html
@@ -101,6 +105,13 @@ for _item in os.getenv("PRIORITY_MOVIES", "").split(","):
     _no, _, _nm = _item.strip().partition(":")
     if _no.strip().isdigit():
         PRIORITY_MOVIES[_no.strip()] = _nm.strip() or _no.strip()
+# 우선 감시할 극장 (비우면 구독 극장 전체). 예) PRIORITY_SITES=0013
+PRIORITY_SITES = {x.strip() for x in os.getenv("PRIORITY_SITES", "").split(",") if x.strip() in SEOUL_IMAX}
+# 30초 추가 확인: 매분 실행이 끝난 뒤 그 분의 LIGHT_CHECK_SECOND 초에 LIGHT_SITES 극장만 한 번 더 봄
+# (날짜 목록 + 우선 감시 영화 날짜 -> 새로 생긴 날짜만 조회). 비우면 끔. 예) LIGHT_CHECK_SECOND=32
+_light = os.getenv("LIGHT_CHECK_SECOND", "").strip()
+LIGHT_CHECK_SECOND = int(_light) % 60 if _light.isdigit() else None
+LIGHT_SITES = [x.strip() for x in os.getenv("LIGHT_SITES", "0013").split(",") if x.strip() in SEOUL_IMAX]
 # 모든 상영관을 알릴 영화 (IMAX 없이 일반관으로만 상영하는 영화 등): "movNo,movNo"
 # 이 영화는 IMAX가 아니어도 모든 회차를 알리고, 우선 감시도 IMAX 필터 없이 전체 상영 날짜로 확인함
 ALL_FORMAT_MOVIES = {x.strip() for x in os.getenv("ALL_FORMAT_MOVIES", "").split(",") if x.strip().isdigit()}
@@ -702,6 +713,8 @@ def key_site(key):
 def priority_dates(site_no, today):
     """우선 감시 영화별 IMAX 날짜 {movNo: set(날짜)}, 실패한 영화는 오류 목록으로"""
     now, errs = {}, []
+    if PRIORITY_SITES and site_no not in PRIORITY_SITES:
+        return now, errs
     for mov in PRIORITY_MOVIES:
         time.sleep(REQUEST_GAP_SEC)
         try:
@@ -745,22 +758,44 @@ def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None, prev_date
     prio_pool.shutdown(wait=False)
     dates = [d["scnYmd"] for d in get_json("searchSiteScnscYmdListBySite", siteNo=site_no)
              if d["scnYmd"] >= today]
-    # 새로 열린 날짜를 맨 먼저 조회 (예매 오픈을 가장 빨리 알리려고)
-    checked = sorted((d for d in dates if d not in skip_dates),
-                     key=lambda d: (prev_dates is not None and d in prev_dates, d))
+    # 조회 순서: 1) 극장에 새로 열린 날짜 2) 우선 감시 영화의 새 날짜 3) 나머지 (예매 오픈을 가장 빨리 알리려고)
+    checked = sorted(d for d in dates if d not in skip_dates)
+    new_first = [d for d in checked if prev_dates is not None and d not in prev_dates]
+    done = set()
+
+    def fetch_all(days):
+        for ymd in days:
+            if ymd not in done:
+                done.add(ymd)
+                fetch_day(ymd)
+
+    def prio_diff(prio_now):
+        diff = {}
+        for mov, ds in prio_now.items():
+            if prio_prev is None or mov not in prio_prev:
+                continue  # 처음 감시하는 영화/극장: 기준선만 저장
+            added = ds - set(prio_prev[mov])
+            if added:
+                diff[mov] = added
+        return diff
+
+    fetch_all(new_first)
+    # 우선 감시 결과가 오면 (기다리지 않고 날짜마다 확인) 그 영화의 새 날짜를 다음 순서로 끼워 넣음
+    prio = {"done": False}
+
+    def take_prio():
+        prio["now"], prio["errs"] = prio_future.result()
+        prio["new"] = prio_diff(prio["now"])
+        prio["done"] = True
+        fetch_all(sorted(set().union(*prio["new"].values())) if prio["new"] else [])  # 건너뛴 날이어도 바로 조회
+
     for ymd in checked:
-        fetch_day(ymd)
-    prio_now, prio_errs = prio_future.result()
-    prio_new = {}
-    for mov, ds in prio_now.items():
-        if prio_prev is None or mov not in prio_prev:
-            continue  # 처음 감시하는 영화/극장: 기준선만 저장
-        added = ds - set(prio_prev[mov])
-        if added:
-            prio_new[mov] = added
-    force = set().union(*prio_new.values()) if prio_new else set()
-    for ymd in sorted(force - set(checked)):  # 우선 영화의 새 날짜는 건너뛴 날이어도 바로 조회
-        fetch_day(ymd)
+        if not prio["done"] and prio_future.done():
+            take_prio()
+        fetch_all([ymd])
+    if not prio["done"]:
+        take_prio()
+    prio_now, prio_errs, prio_new = prio["now"], prio["errs"], prio["new"]
     return found, set(dates), imax_dates, prio_now, prio_new, prio_errs, real_imax
 
 
@@ -1189,19 +1224,31 @@ def wait_for_scan_second(now=None):
     return wait
 
 
-def run_scan():
-    waited = wait_for_scan_second()
-    if waited:
-        print(f"waited {waited:.1f}s for :{SCAN_SECOND:02d}")
+def run_scan(light=False):
+    if not light:
+        waited = wait_for_scan_second()
+        if waited:
+            print(f"waited {waited:.1f}s for :{SCAN_SECOND:02d}")
     if not acquire_lock():
         return "skip: previous run still in progress"
     try:
-        return _run_scan()
+        return _run_scan(light)
     finally:
         release_lock()
 
 
-def _run_scan():
+def light_check_wait(started, now=None):
+    """매분 실행이 시작된 분의 LIGHT_CHECK_SECOND 초까지 남은 시간 (지났거나 끔이면 None)"""
+    if LIGHT_CHECK_SECOND is None:
+        return None
+    now = time.time() if now is None else now
+    target = (started // 60) * 60 + LIGHT_CHECK_SECOND
+    wait = target - now
+    return wait if 0 < wait <= 55 else None
+
+
+def _run_scan(light=False):
+    """light=True: 30초 확인. LIGHT_SITES 중 추적 중인 극장만, 새로 생긴 날짜(+우선 영화 새 날짜)만 조회"""
     subs, subs_etag = load_subs()
     if subs_etag is None and subs:  # 첫 실행: 관리자를 전체 극장 구독자로 저장
         update_subs(lambda s: None)
@@ -1214,6 +1261,10 @@ def _run_scan():
     st = load_state()
     if backoff_skip(st["failures"]):
         return f"skip: backoff (failures {st['failures']})"
+    if light:
+        needed = [n for n in needed if n in LIGHT_SITES and n in st["tracked"] and n in st["open_dates"]]
+        if not needed:
+            return "light: no sites"
     movie_kw = os.getenv("MOVIE_KEYWORD", "").strip()
     today = now_kst().strftime("%Y%m%d")
 
@@ -1223,13 +1274,15 @@ def _run_scan():
         save_state(st)
         return "no subscribers"
 
-    full = time.time() - st["full_at"] >= FULL_SCAN_SEC
+    full = (not light) and time.time() - st["full_at"] >= FULL_SCAN_SEC
     # 빠른 조회일 때만 이미 IMAX가 있는 날짜를 건너뜀 (새로 추적하는 극장은 항상 전체 조회)
     skips = {no: (st["imax_dates"].get(no, set()) if (not full and no in st["tracked"]) else set())
              for no in needed}
+    if light:  # 이미 아는 날짜는 모두 건너뜀 -> 새 날짜와 우선 영화의 새 날짜만 조회
+        skips = {no: set(st["open_dates"][no]) | {"_"} for no in needed}
     # 극장들은 동시에 조회 (극장 안에서는 날짜를 순서대로, 요청 사이 간격 유지)
     # KOBIS 조회 시점이면 CGV 조회와 동시에 시작 (실행 시간이 늘어나지 않게). 비교는 CGV 결과를 반영한 뒤
-    do_kobis = kobis_due(st, full)
+    do_kobis = kobis_due(st, full) and not light
     # CGV 알림은 KOBIS를 기다리지 않음: CGV 결과를 먼저 처리/전송하고 KOBIS 결과는 맨 끝에서 받음
     others = [n for n in KOBIS_THEA if n not in needed] if do_kobis else []  # 구독자 없는 극장 (KOBIS만)
 
@@ -1309,6 +1362,9 @@ def _run_scan():
             failed.append((no, e))
             print(f"[API 오류] {SEOUL_IMAX[no]} | {e}")
 
+    if not ok_sites and light:  # 30초 확인 실패는 다음 매분 조회에 맡김 (실패 횟수/백오프에 넣지 않음)
+        send_pool.shutdown(wait=True)
+        return f"light fail: {'; '.join(errors)}"
     if not ok_sites:
         send_pool.shutdown(wait=True)
         st["failures"] += 1
@@ -1371,8 +1427,9 @@ def _run_scan():
     # 우선 감시(ByMov) 실패는 날짜 조회와 별개라 전체 조회 완료로 봄 (실패할 때마다 매분 전체 조회가 되지 않게)
     if full and ok_sites >= set(needed):
         st["full_at"] = time.time()
-    # 이번에 실패한 극장은 추적 상태를 유지 (다음 성공 때 놓친 회차를 알림)
-    st["tracked"] = ok_sites | (st["tracked"] & set(needed))
+    # 이번에 실패한 극장은 추적 상태를 유지 (다음 성공 때 놓친 회차를 알림). 30초 확인은 추적 목록을 안 바꿈
+    if not light:
+        st["tracked"] = ok_sites | (st["tracked"] & set(needed))
 
     # KOBIS: CGV 예매 전에 등록된 IMAX 일정 (CGV 조회 결과를 반영한 뒤 비교)
     soon = None
@@ -1393,7 +1450,7 @@ def _run_scan():
         print(f"[KOBIS 오류] {e}")
     save_state(st)
 
-    result = (f"{'full' if full else 'quick'}: subs {len(subs)}, sites {len(needed)}, "
+    result = (f"{'light' if light else 'full' if full else 'quick'}: subs {len(subs)}, sites {len(needed)}, "
               f"imax {len(found)}, new {new_total}, "
               f"dates {dates_total}, prio {prio_hits}, "
               f"first {sorted(no for _, no in firsts)}, "
@@ -1439,6 +1496,13 @@ def lambda_handler(event, context):
         return {"result": f"test sent to {', '.join(done)}" if done else "CHANNEL_ID/FORMAT_CHANNELS 없음"}
     if event.get("setup_webhook"):
         return setup_webhook(event["setup_webhook"])
+    started = time.time()
     result = run_scan()
     print(result)
+    wait = light_check_wait(started) if not result.startswith("skip") else None
+    if wait is not None:  # 같은 분의 LIGHT_CHECK_SECOND 초에 한 번 더 (새 날짜만 가볍게)
+        time.sleep(wait)
+        light = run_scan(light=True)
+        print(light)
+        result += f" | {light}"
     return {"result": result}

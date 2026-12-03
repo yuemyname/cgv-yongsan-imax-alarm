@@ -75,3 +75,12 @@ GitHub Actions 워크플로는 비활성화되어 있습니다.
 - 채널 알림: `CHANNEL_ID`(예: `@cgvimax`, 봇이 채널 관리자여야 함), `CHANNEL_SITES`(기본 `0013` 용산), `CHANNEL_ALL_FORMAT`(1이면 일반관 회차도), `CHANNEL_DATES`(1이면 📅 새 날짜도). 기본은 용산·모든 영화·IMAX 회차만. 테스트 이벤트 `{"test_channel": true}`
 - 특별관 채널: `FORMAT_CHANNELS`(예: `@yong4dx:4DX,@yongscreenx:SCREENX`, 형식 뒤에 `:0013+0074`처럼 극장 지정 가능, 기본 용산). 그 채널에는 해당 극장의 4DX/SCREENX 새 회차만, 모든 영화, 관 이름과 함께 보냄. 형식은 상영 형식(`movkndDsplNm`)으로 판단 (`4DX 2D`, `ULTRA 4DX 2D`, `SCREENX 2D`, `SCREENX DOLBY ATMOS 2D`; 4DX관의 일반 2D 상영은 제외). 처음 켜면 기존 회차는 기준선만 잡고 알리지 않음. 봇 구독자와 IMAX 채널, 빠른 조회 건너뛰기 기준, 첫 오픈 판단은 그대로 IMAX 기준. `{"test_channel": true}` 는 형식 채널에도 연결 확인 메시지를 보냄 (`{"test_channel": "@a,@b"}` 면 그 채널만)
 - KOBIS 예고 알림 🔮: 영화관입장권 통합전산망(KOBIS) 상영내역을 30분마다(전체 조회 때) 극장당 1번 조회(`findShowHistorySc.do` 폼 POST, 토큰 불필요). CGV에 아직 없는 IMAX 회차가 KOBIS에 등록되면 "CGV 예매 전" 예고 알림. 극장이 KOBIS에 스케줄을 먼저 보내는 경우가 있음 (예: 영등포 12/21 듄3 IMAX가 CGV 오픈 전에 KOBIS에 등록됨). `KOBIS_SCAN_SEC`(기본 1800, 0=끔), `KOBIS_DAYS`(기본 35), `KOBIS_NOTIFY`(`admin` 기본=관리자만, `subs`=극장 구독자+채널). 처음 실행 때는 지금 CGV에 없는 KOBIS 일정을 관리자에게 한 번 요약. KOBIS 실패는 CGV 알림에 영향 없음
+
+### 알림 속도 관련 (2026-12)
+- 날짜 단위 즉시 전송: 날짜 하나를 조회하자마자 새 회차/새 날짜를 바로 보냄 (실행 전체가 끝나길 기다리지 않음). 한 번에 여러 날짜가 열리면 날짜마다 메시지
+- 조회 순서: 극장에 새로 열린 날짜 → 우선 감시 영화의 새 날짜 → 나머지
+- 받는 곳(구독자·채널)에는 동시에 전송
+- `PRIORITY_SITES`: 우선 감시(`searchSiteScnscYmdListByMov`)를 이 극장만 (예: `0013`)
+- `LIGHT_CHECK_SECOND`(예: `32`) + `LIGHT_SITES`(기본 `0013`): 매분 실행 뒤 같은 분의 그 초에 해당 극장의 날짜 목록과 우선 영화 날짜만 다시 보고, 새 날짜만 조회해서 알림 → 새 날짜 감지 주기 약 30초. 실패해도 실패 횟수/백오프에 넣지 않음
+- 람다 메모리 256MB (30초 확인으로 실행 시간이 늘어도 무료 한도 안)
+
