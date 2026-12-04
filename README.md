@@ -43,6 +43,14 @@ CGV는 해외 IP(GitHub Actions)를 차단해서, 실제 운영은 `lambda/lambd
 - `/statss` — (관리자만) 구독자 수, 극장별 인원, 채널 구독자 수, 최근 가입 30명. `/statss all` 은 전체 목록. 다른 사람이 보내면 도움말만 나옴
 - 명령어 메뉴를 바꾼 뒤에는 콘솔 테스트 이벤트 `{"setup_commands": true}` 로 다시 등록 (관리자 대화방에만 `/statss` 가 메뉴에 보임)
 
+
+### 조회 순서 (극장마다)
+1. 날짜 목록(BySite)에 새로 생긴 날짜
+2. **마지막 IMAX 오픈일 다음 날**: 날짜 목록에 아직 없어도 회차 조회(searchMovScnInfo)로 미리 확인. 회차가 있으면 새 날짜로 알리고 기록
+3. 우선 감시 영화의 새 날짜
+4. 마지막 IMAX 오픈일 이후 날짜 → 5. 나머지 앞 날짜
+- 마지막 IMAX 오픈일은 상태 파일 `frontier` 에 극장별로 저장 (전체 조회 때 다시 계산, 그 사이엔 더 뒤 날짜에 IMAX가 보이면 늘림). 30초 확인도 2번을 함
+
 ### 구성
 - 함수: `cgv-test` (ap-northeast-2), Python 3.13, 제한 시간 3분
 - 1분 조회: EventBridge 규칙 `cgv-imax-alert-every-5min`(이름만 5min, 실제 `rate(1 minute)`) — 구독자가 있는 극장만 조회, 구독자별로 자기 극장 알림만 발송

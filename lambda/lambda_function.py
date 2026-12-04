@@ -998,15 +998,25 @@ def priority_dates(site_no, today):
     return now, errs
 
 
-def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None, prev_dates=None, on_day=None):
+def next_day(ymd):
+    return (datetime.strptime(ymd, "%Y%m%d") + timedelta(days=1)).strftime("%Y%m%d")
+
+
+def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None, prev_dates=None, on_day=None,
+              frontier=None):
     """skip_dates 에 있는 날짜는 건너뜀. 단 우선 감시 영화의 새 IMAX 날짜는 항상 조회.
+    frontier: 이 극장에 IMAX 가 열린 마지막 날짜. 그 다음 날은 날짜 목록에 없어도 미리 조회하고,
+    그 뒤 날짜들을 앞 날짜보다 먼저 조회 (다음 예매 오픈은 마지막 오픈일 다음 날일 가능성이 가장 높음)
     (찾은 회차, 확인한 날짜, IMAX가 있는 날짜, 우선 영화 IMAX 날짜, 우선 영화 새 날짜, 우선 감시 오류) 반환"""
     found, imax_dates, real_imax = {}, set(), set()  # imax_dates: 알릴 회차가 있는 날짜 (빠른 조회 건너뛰기용)
 
-    def fetch_day(ymd):
+    def fetch_day(ymd, probe=False):
         time.sleep(REQUEST_GAP_SEC)
         day = {}
-        for s in get_json("searchMovScnInfo", siteNo=site_no, scnYmd=ymd, rtctlScopCd="08"):
+        rows = get_json("searchMovScnInfo", siteNo=site_no, scnYmd=ymd, rtctlScopCd="08")
+        if probe and not rows:
+            return 0  # 아직 안 열린 날 (빈 목록) -> 새 날짜로 보지 않음
+        for s in rows:
             if is_target(s, movie_kw, site_no):
                 day[show_key(site_no, s)] = s
                 if is_base(s):  # 4DX/SCREENX 는 건너뛰기 기준에 넣지 않음 (IMAX 감지 속도 유지)
@@ -1019,6 +1029,7 @@ def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None, prev_date
                 on_day(site_no, ymd, day)
             except Exception as e:
                 print(f"[즉시 알림 오류] {SEOUL_IMAX[site_no]} {ymd} | {type(e).__name__}: {e}")
+        return len(rows)
 
     # 우선 감시(ByMov)는 별도 스레드에서 동시에: CGV 쪽에서 느려도 날짜 조회가 기다리지 않음
     prio_pool = ThreadPoolExecutor(max_workers=1)
@@ -1026,8 +1037,11 @@ def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None, prev_date
     prio_pool.shutdown(wait=False)
     dates = [d["scnYmd"] for d in get_json("searchSiteScnscYmdListBySite", siteNo=site_no)
              if d["scnYmd"] >= today]
-    # 조회 순서: 1) 극장에 새로 열린 날짜 2) 우선 감시 영화의 새 날짜 3) 나머지 (예매 오픈을 가장 빨리 알리려고)
+    # 조회 순서: 1) 극장에 새로 열린 날짜 2) 마지막 IMAX 오픈일 다음 날 (목록에 없어도) 3) 우선 감시 영화의 새 날짜
+    #           4) 마지막 IMAX 오픈일 이후 날짜 5) 나머지 앞 날짜 (예매 오픈을 가장 빨리 알리려고)
     checked = sorted(d for d in dates if d not in skip_dates)
+    if frontier:
+        checked = [d for d in checked if d > frontier] + [d for d in checked if d <= frontier]
     new_first = [d for d in checked if prev_dates is not None and d not in prev_dates]
     done = set()
 
@@ -1048,6 +1062,11 @@ def scan_site(site_no, today, movie_kw, skip_dates=(), prio_prev=None, prev_date
         return diff
 
     fetch_all(new_first)
+    probe = next_day(frontier) if frontier else None
+    if probe and probe >= today and probe not in dates and probe not in done:
+        done.add(probe)
+        if fetch_day(probe, probe=True):  # 날짜 목록보다 회차가 먼저 열린 경우: 열린 날짜로 기록
+            dates.append(probe)
     # 우선 감시 결과가 오면 (기다리지 않고 날짜마다 확인) 그 영화의 새 날짜를 다음 순서로 끼워 넣음
     prio = {"done": False}
 
@@ -1303,7 +1322,8 @@ def load_state():
     if not data:
         return {"seen": set(), "tracked": set(), "failures": 0, "imax_dates": {}, "full_at": 0,
                 "known": {}, "alerted": None, "open_dates": {}, "prio": {},
-                "kobis": {}, "kobis_at": 0, "kobis_alerted": None, "fmt_tracked": set(), "transient": 0}
+                "kobis": {}, "kobis_at": 0, "kobis_alerted": None, "fmt_tracked": set(), "transient": 0,
+                "frontier": {}}
     st = {"seen": set(data.get("seen", [])), "failures": int(data.get("failures", 0)),
           "tracked": set(data.get("tracked", [])),
           "imax_dates": {k: set(v) for k, v in (data.get("imax_dates") or {}).items()},
@@ -1323,7 +1343,8 @@ def load_state():
           "kobis_alerted": data.get("kobis_alerted"),
           # 기준선을 잡은 '극장:형식' (형식 채널을 새로 켜면 기존 회차는 알리지 않고 기준선만)
           "fmt_tracked": set(data.get("fmt_tracked") or []),
-          "transient": int(data.get("transient", 0))}  # 일시적 오류 연속 횟수
+          "transient": int(data.get("transient", 0)),  # 일시적 오류 연속 횟수
+          "frontier": dict(data.get("frontier") or {})}  # 극장별 IMAX 가 열린 마지막 날짜
     if data.get("v") == 2:  # 서울 5곳 전체를 추적하던 이전 버전
         st["tracked"] = set(SEOUL_IMAX)
     elif data.get("v") not in (3, STATE_VERSION):  # 그보다 오래된 형식은 처음부터
@@ -1354,6 +1375,7 @@ def save_state(st):
         "kobis_at": st["kobis_at"],
         "kobis_alerted": st.get("kobis_alerted"),
         "transient": st.get("transient", 0),
+        "frontier": {k: v for k, v in st["frontier"].items() if v and v >= today and k in st["tracked"]},
         "fmt_tracked": sorted(p for p in st["fmt_tracked"]
                               if p.split(":")[1] in EXTRA_FORMATS.get(p.split(":")[0], ())),
         "updated": now_kst().isoformat(timespec="seconds"),
@@ -1602,8 +1624,10 @@ def _run_scan(light=False):
                   f"{', 새 날짜' if is_new_date else ''} -> {len(jobs)}곳")
 
     pool = ThreadPoolExecutor(max_workers=len(needed) + (len(KOBIS_THEA) + len(others) if do_kobis else 0))
+    frontiers = {no: st["frontier"].get(no) or max(st["imax_dates"].get(no) or [""]) or None
+                 for no in needed}  # 마지막 IMAX 오픈일 (처음엔 IMAX 날짜 중 마지막)
     futures = {no: pool.submit(scan_site, no, today, movie_kw, skips[no], st["prio"].get(no),
-                               prev_open[no], on_day)
+                               prev_open[no], on_day, frontiers[no] if no in st["tracked"] else None)
                for no in needed}
     kfutures = {no: pool.submit(kobis_site, no, today) for no in KOBIS_THEA} if do_kobis else {}
     ofutures = {no: pool.submit(kobis_cgv_site, no, today) for no in others}
@@ -1632,6 +1656,12 @@ def _run_scan(light=False):
             st["open_dates"][no] = (prev_dates or set()) | open_dates
             prev = st["imax_dates"].get(no, set())
             st["imax_dates"][no] = (imax_dates if not skips[no] else (prev & open_dates) | imax_dates)
+            # 마지막 IMAX 오픈일: 전체 조회면 새로 계산, 일부만 본 조회면 더 뒤 날짜가 보일 때만 늘림
+            last = max(real_imax) if real_imax else None
+            if not skips[no]:
+                st["frontier"][no] = last
+            elif last and last > (frontiers[no] or ""):
+                st["frontier"][no] = last
             ok_sites.add(no)
         except Exception as e:
             errors.append(f"{SEOUL_IMAX[no]}: {e}")
