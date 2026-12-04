@@ -125,6 +125,10 @@ LIGHT_SITES = [x.strip() for x in os.getenv("LIGHT_SITES", "0013").split(",") if
 ALL_FORMAT_MOVIES = {x.strip() for x in os.getenv("ALL_FORMAT_MOVIES", "").split(",") if x.strip().isdigit()}
 # 텔레그램 채널에도 알림 (봇이 채널 관리자여야 함). 예) CHANNEL_ID=@cgvimax
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
+# 비공개 봇: PUBLIC_BOT=1 이 아니면 관리자(TELEGRAM_CHAT_ID)와 ALLOWED_CHATS(쉼표 구분 chat id)만 봇을 쓰고 알림을 받음
+PUBLIC_BOT = os.getenv("PUBLIC_BOT", "0") == "1"
+ALLOWED_CHATS = {x.strip() for x in os.getenv("ALLOWED_CHATS", "").split(",") if x.strip()}
+PRIVATE_REPLY = "이 봇은 개인용이라 사용할 수 없어요."
 CHANNEL_SITES = [x.strip() for x in os.getenv("CHANNEL_SITES", "0013").split(",") if x.strip() in SEOUL_IMAX]
 CHANNEL_ALL_FORMAT = os.getenv("CHANNEL_ALL_FORMAT", "0") == "1"  # 1 이면 ALL_FORMAT_MOVIES 일반관 회차도 채널에 보냄
 CHANNEL_DATES = os.getenv("CHANNEL_DATES", "0") == "1"  # 1 이면 📅 새 예매 날짜 알림도 채널에 보냄
@@ -786,6 +790,45 @@ def handle_callback(cb):
     _edit(chat_id, message_id, text=settings_text(mine), reply_markup=keyboard(mine))
 
 
+def allowed_chat(chat_id):
+    chat_id = str(chat_id)
+    return PUBLIC_BOT or is_admin_chat(chat_id) or chat_id in ALLOWED_CHATS
+
+
+def allowed_subs(subs):
+    return {k: v for k, v in subs.items() if allowed_chat(k)}
+
+
+def prune_subs():
+    """비공개 모드에서 허용되지 않은 구독자를 구독자 파일에서 지움"""
+    def fn(subs):
+        gone = [k for k in subs if not allowed_chat(k)]
+        names = [f"{subs[k].get('name') or '이름 없음'} ({k})" for k in gone]
+        for k in gone:
+            subs.pop(k)
+        return names
+    _, removed = update_subs(fn)
+    return removed
+
+
+def reject(update):
+    """허용되지 않은 사람: 구독 정보를 지우고 짧게 안내 (알림은 이미 안 감)"""
+    if "callback_query" in update:
+        cb = update["callback_query"]
+        chat_id = str(cb["message"]["chat"]["id"])
+        tg("answerCallbackQuery", callback_query_id=cb["id"], text=PRIVATE_REPLY)
+    else:
+        msg = update["message"]
+        chat_id = str(msg["chat"]["id"])
+        if msg["chat"].get("type", "private") != "private":
+            return  # 그룹에 초대된 경우 조용히 무시
+        send(chat_id, PRIVATE_REPLY)
+    subs, _ = load_subs()
+    if chat_id in subs:
+        update_subs(lambda s: s.pop(chat_id, None))
+    print(f"비공개 봇: {chat_id} 거절")
+
+
 def handle_webhook(event):
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
     if not hmac.compare_digest(headers.get("x-telegram-bot-api-secret-token", ""), webhook_secret()):
@@ -795,7 +838,10 @@ def handle_webhook(event):
         body = base64.b64decode(body).decode("utf-8")
     update = json.loads(body)
     try:
-        if "callback_query" in update:
+        chat = ((update.get("callback_query") or {}).get("message") or update.get("message") or {}).get("chat")
+        if chat is not None and not allowed_chat(chat["id"]):
+            reject(update)
+        elif "callback_query" in update:
             handle_callback(update["callback_query"])
         elif "message" in update:
             handle_message(update["message"])
@@ -1482,7 +1528,7 @@ def _run_scan(light=False):
     subs, subs_etag = load_subs()
     if subs_etag is None and subs:  # 첫 실행: 관리자를 전체 극장 구독자로 저장
         update_subs(lambda s: None)
-    targets = dict(subs)  # 알림 받을 곳: 구독자 + 채널
+    targets = allowed_subs(subs)  # 알림 받을 곳: (허용된) 구독자 + 채널
     if CHANNEL_ID and CHANNEL_SITES:
         targets[CHANNEL_ID] = {"sites": CHANNEL_SITES, "channel": True}
     for c in FORMAT_CHANNELS:
@@ -1729,6 +1775,11 @@ def lambda_handler(event, context):
         return {"result": f"test sent to {', '.join(done)}" if done else "CHANNEL_ID/FORMAT_CHANNELS 없음"}
     if event.get("setup_webhook"):
         return setup_webhook(event["setup_webhook"])
+    if event.get("prune_subs"):  # 비공개 모드에서 허용되지 않은 구독자 지우기
+        removed = prune_subs()
+        if removed:
+            admin_notify("비공개 봇: 구독자에서 뺐어요\n" + "\n".join(removed))
+        return {"removed": removed}
     if event.get("setup_commands"):  # 명령어 메뉴만 다시 등록 (웹훅은 그대로)
         return setup_commands()
     started = time.time()

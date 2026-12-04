@@ -31,6 +31,8 @@
 CGV는 해외 IP(GitHub Actions)를 차단해서, 실제 운영은 `lambda/lambda_function.py` 를 AWS Lambda 서울 리전에서 돌립니다.
 
 ### 구독자용 사용법 (텔레그램 봇)
+- 기본은 **비공개**: 관리자(`TELEGRAM_CHAT_ID`)와 `ALLOWED_CHATS`(쉼표 구분 chat id)만 봇을 쓰고 알림을 받음. 다른 사람이 누르면 "개인용" 안내만 나가고 구독 정보는 지워짐. 공개로 돌리려면 `PUBLIC_BOT=1`
+- 이미 들어온 다른 구독자 정리: 콘솔 테스트 이벤트 `{"prune_subs": true}`
 - `/start` — 안내 + 극장 선택 버튼
 - `/cinema` — 알림 받을 극장 켜고 끄기 (용산아이파크몰, 압구정, 영등포타임스퀘어, 왕십리, 천호). 예전 이름 `/settings` 도 동작
 - `/movies` — 알림 받을 영화 고르기 (기본: 전체 영화. 하나라도 고르면 고른 영화만)
