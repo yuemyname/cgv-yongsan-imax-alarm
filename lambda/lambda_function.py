@@ -14,7 +14,8 @@ CGV 서울 IMAX 예매 오픈 알리미 - AWS Lambda (서울 리전) 버전, 구
      KOBIS(영화관입장권 통합전산망) 상영내역을 30분마다(전체 조회 때) 서울 IMAX 5곳 모두 보고, CGV에 아직 없는 IMAX 회차가
      등록되면 🔮 예고 알림 (기본은 관리자에게만, KOBIS_NOTIFY=subs 면 극장 구독자/채널에도)
   2) Function URL (텔레그램 웹훅) -> 구독자가 봇에서 극장/영화를 고르는 명령/버튼 처리
-  3) 콘솔 테스트 이벤트       -> {"test_notify": true}, {"setup_webhook": "<Function URL>"}
+  3) 콘솔 테스트 이벤트       -> {"test_notify": true}, {"setup_webhook": "<Function URL>"},
+                                 {"setup_commands": true} (명령어 메뉴만 다시 등록)
 조회만 합니다 (로그인/예매/결제 없음).
 
 환경변수
@@ -66,6 +67,7 @@ SEOUL_IMAX = {
     "0074": "왕십리",
     "0199": "천호",
 }
+SITE_SHORT = {"0013": "용산", "0040": "압구정", "0059": "영등포", "0074": "왕십리", "0199": "천호"}
 CO_CD = "A420"
 BASE = "https://cgv.co.kr/api/v1/booking"
 BOOKING_URL = "https://cgv.co.kr/cnm/movieBook/cinema"
@@ -161,6 +163,7 @@ KOBIS_DAYS = int(os.getenv("KOBIS_DAYS", "35") or 35)  # 오늘부터 며칠 뒤
 KOBIS_NOTIFY = os.getenv("KOBIS_NOTIFY", "admin").strip()  # admin = 관리자만, subs = 구독자/채널에도
 STATE_KEY = "cgv-imax-state.json"
 SUBS_KEY = "subscribers.json"
+STATS_LIST_MAX = 30  # /statss 에 기본으로 보여 줄 구독자 수 (/statss all 은 전부)
 STATE_VERSION = 4  # v3: 추적 극장(tracked), v4: 극장별로 본 IMAX 영화(known)
 KNOWN_KEEP_DAYS = 60  # 마지막 상영일이 이보다 오래 지난 영화는 잊음 (재개봉하면 다시 '첫 오픈')
 KST = timezone(timedelta(hours=9))
@@ -168,6 +171,7 @@ KST = timezone(timedelta(hours=9))
 ON = "✅"
 OFF = "⬜"
 ICON_OPEN = "\U0001F3AC"
+ICON_STATS = "\U0001F4CA"
 ICON_TEST = "\U0001F514"
 ICON_WARN = "⚠️"
 ICON_DATE = "\U0001F4C5"
@@ -398,7 +402,7 @@ def build_jobs(targets, new, new_dates, firsts):
                 extra["reply_markup"] = {"inline_keyboard": [
                     [{"text": f"➕ {name} 알림 받기"[:60], "callback_data": f"am:{no}"[:64]}]
                     for no, name in sorted(add.items(), key=lambda x: x[1])[:8]]}
-        foot = {"footer": ""} if is_channel else {}  # 채널은 /settings 안내 없이
+        foot = {"footer": ""} if is_channel else {}  # 채널은 /cinema 안내 없이
         if fmt:
             foot["fmt"] = fmt
         if mine and my_dates:
@@ -501,7 +505,7 @@ HELP = ("CGV 서울 IMAX 예매 오픈 알리미예요.\n"
         "선택한 극장에 새 IMAX 회차가 열리면 1~2분 안에 알려드려요.\n"
         "처음으로 IMAX 예매가 열린 영화는 영화 선택과 상관없이 알려드려요.\n"
         "극장에 새 예매 날짜가 열려도 알려드려요.\n\n"
-        "/settings - 알림 받을 극장 고르기\n"
+        "/cinema - 알림 받을 극장 고르기\n"
         "/movies - 알림 받을 영화 고르기\n"
         "/status - 지금 설정 보기\n"
         "/stop - 알림 끄기")
@@ -556,18 +560,88 @@ def movies_text(movies, showing):
 def status_text(entry):
     return (f"극장: {site_names(entry.get('sites', []))}\n"
             f"영화: {movie_names(entry.get('movies'))}\n{FIRST_NOTE}\n"
-            "변경: /settings (극장), /movies (영화)")
+            "변경: /cinema (극장), /movies (영화)")
+
+
+def is_admin_chat(chat_id):
+    admin = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    return bool(admin) and str(chat_id) == admin
+
+
+def channel_counts():
+    """봇이 관리자로 있는 공개 채널의 구독자 수 [(채널, 수 또는 None)]"""
+    chats = ([CHANNEL_ID] if CHANNEL_ID else []) + [c["chat"] for c in FORMAT_CHANNELS]
+    out = []
+    for c in dict.fromkeys(chats):
+        try:
+            out.append((c, tg("getChatMemberCount", chat_id=c).get("result")))
+        except Exception as e:
+            print(f"채널 인원 조회 실패 {c}: {e}")
+            out.append((c, None))
+    return out
+
+
+def _sub_line(i, chat_id, e):
+    who = e.get("name") or "이름 없음"
+    if e.get("user"):
+        who += f" @{e['user']}"
+    sites = "·".join(SITE_SHORT.get(n, n) for n in SEOUL_IMAX if n in e.get("sites", [])) or "극장 없음"
+    movies = e.get("movies")
+    mv = "전체 영화" if movies is None else (f"영화 {len(movies)}개" if movies else "첫 오픈만")
+    joined = (e.get("joined") or "")[5:10].replace("-", "/")
+    return f"{i}. {who} ({chat_id})\n    {sites} · {mv}" + (f" · {joined} 가입" if joined else "")
+
+
+def stats_messages(subs, show_all=False, channels=()):
+    """관리자 /statss 응답 (4000자 단위로 나눈 메시지 목록)"""
+    now = now_kst()
+    week_ago = (now - timedelta(days=7)).isoformat()
+    total = len(subs)
+    lines = [f"{ICON_STATS} 봇 구독자 {total}명 ({now:%m/%d %H:%M})", ""]
+    lines.append("극장별")
+    for no, name in SEOUL_IMAX.items():
+        lines.append(f"• {name} {sum(1 for e in subs.values() if no in e.get('sites', []))}")
+    all_mv = sum(1 for e in subs.values() if e.get("movies") is None)
+    lines.append(f"\n영화: 전체 {all_mv} · 고른 영화 {total - all_mv}")
+    lines.append(f"최근 7일 가입 {sum(1 for e in subs.values() if (e.get('joined') or '') >= week_ago)}")
+    if channels:
+        lines.append("\n채널 구독자")
+        lines += [f"• {c} {'확인 실패' if n is None else f'{n}명'}" for c, n in channels]
+    ordered = sorted(subs.items(), key=lambda kv: kv[1].get("joined") or "", reverse=True)
+    if not show_all and len(ordered) > STATS_LIST_MAX:
+        lines.append(f"\n최근 가입 {STATS_LIST_MAX}명 (전체 목록: /statss all)")
+        ordered = ordered[:STATS_LIST_MAX]
+    elif ordered:
+        lines.append("\n구독자 목록 (최근 가입순)")
+    lines += [_sub_line(i, cid, e) for i, (cid, e) in enumerate(ordered, 1)]
+
+    msgs, cur = [], ""
+    for line in lines:
+        if len(cur) + len(line) + 1 > 4000:
+            msgs.append(cur.rstrip())
+            cur = ""
+        cur += line + "\n"
+    if cur.strip():
+        msgs.append(cur.rstrip())
+    return msgs
 
 
 def handle_message(msg):
     chat_id = str(msg["chat"]["id"])
     text = (msg.get("text") or "").strip()
-    cmd = text.split()[0].split("@")[0].lower() if text else ""
+    parts = text.split()
+    cmd = parts[0].split("@")[0].lower() if parts else ""
+    if cmd == "/statss" and is_admin_chat(chat_id):  # 관리자 전용. 다른 사람에겐 모르는 명령처럼 도움말
+        subs, _ = load_subs()
+        show_all = len(parts) > 1 and parts[1].lower() == "all"
+        for m in stats_messages(subs, show_all, channel_counts()):
+            send(chat_id, m)
+        return
     subs, _ = load_subs()
     entry = subs.get(chat_id, {})
     mine = entry.get("sites", [])
 
-    if cmd in ("/start", "/settings"):
+    if cmd in ("/start", "/cinema", "/settings"):  # /settings 는 예전 이름 (계속 동작)
         if cmd == "/start":
             send(chat_id, HELP)
         send(chat_id, settings_text(mine), reply_markup=keyboard(mine))
@@ -601,10 +675,21 @@ def handle_callback(cb):
     if data == "ma" or data.startswith("m:") or data.startswith("am:"):
         showing = current_movies()
 
+    username = cb.get("from", {}).get("username")
+
     def new_entry():
         return {"sites": [], "name": who, "joined": now_kst().isoformat(timespec="seconds")}
 
+    def touch(entry):  # /statss 에 보이는 이름을 최신으로
+        if who:
+            entry["name"] = who
+        if username:
+            entry["user"] = username
+        else:
+            entry.pop("user", None)
+
     def keep(subs, entry):
+        touch(entry)
         if entry["sites"] or entry.get("movies") is not None:
             subs[chat_id] = entry
         else:
@@ -665,11 +750,11 @@ def handle_callback(cb):
         entry = subs.get(chat_id, {})
         tg("answerCallbackQuery", callback_query_id=cb["id"])
         if not entry.get("sites"):
-            text = "선택한 극장이 없어서 알림이 오지 않아요. /settings 로 다시 고를 수 있어요."
+            text = "선택한 극장이 없어서 알림이 오지 않아요. /cinema 로 다시 고를 수 있어요."
         elif data == "done":
             text = (f"설정 완료! 알림 받는 극장: {site_names(entry['sites'])}\n"
                     f"영화: {movie_names(entry.get('movies'))} (변경: /movies)\n"
-                    "새 IMAX 회차가 열리면 알려드릴게요. 극장 변경: /settings")
+                    "새 IMAX 회차가 열리면 알려드릴게요. 극장 변경: /cinema")
         else:
             text = f"설정 완료!\n{status_text(entry)}"
         _edit(chat_id, message_id, text=text)
@@ -722,13 +807,26 @@ def handle_webhook(event):
 def setup_webhook(url):
     r1 = tg("setWebhook", url=url, secret_token=webhook_secret(),
             allowed_updates=["message", "callback_query"], drop_pending_updates=True)
-    r2 = tg("setMyCommands", commands=[
-        {"command": "settings", "description": "알림 받을 극장 고르기"},
-        {"command": "movies", "description": "알림 받을 영화 고르기"},
-        {"command": "status", "description": "지금 설정 보기"},
-        {"command": "stop", "description": "알림 끄기"},
-    ])
-    return {"setWebhook": r1, "setMyCommands": r2}
+    return {"setWebhook": r1, **setup_commands()}
+
+
+BOT_COMMANDS = [
+    {"command": "cinema", "description": "알림 받을 극장 고르기"},
+    {"command": "movies", "description": "알림 받을 영화 고르기"},
+    {"command": "status", "description": "지금 설정 보기"},
+    {"command": "stop", "description": "알림 끄기"},
+]
+
+
+def setup_commands():
+    """명령어 메뉴 등록. 모두에게는 기본 목록, 관리자 대화방에만 /statss 추가"""
+    out = {"setMyCommands": tg("setMyCommands", commands=BOT_COMMANDS)}
+    admin = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if admin:
+        out["setMyCommands(admin)"] = tg(
+            "setMyCommands", scope={"type": "chat", "chat_id": admin},
+            commands=BOT_COMMANDS + [{"command": "statss", "description": "구독자 목록 (관리자)"}])
+    return out
 
 
 # ───────────────────────── CGV 조회 ─────────────────────────
@@ -1216,7 +1314,7 @@ def save_state(st):
     })
 
 
-def build_alert(shows, firsts=(), footer="\n\n변경: /settings (극장), /movies (영화)", fmt=None):
+def build_alert(shows, firsts=(), footer="\n\n변경: /cinema (극장), /movies (영화)", fmt=None):
     """searchMovScnInfo 로 잡은 새 IMAX 회차 알림 (처음 열린 영화도 같은 형식).
     firsts 는 받는 사람 판단과 ➕ 버튼에만 쓰고 메시지에는 따로 표시하지 않음"""
     grouped = {}
@@ -1255,7 +1353,7 @@ def build_date_alert(by_site, footer=True):
     text = f"{ICON_DATE} 새 예매 날짜 오픈\n" + "\n".join(lines)
     if footer:
         text += ("\n(IMAX 표시가 없는 날짜는 아직 IMAX 회차가 없어요)"
-                 "\n\n변경: /settings (극장), /movies (영화)")
+                 "\n\n변경: /cinema (극장), /movies (영화)")
     return text
 
 
@@ -1631,6 +1729,8 @@ def lambda_handler(event, context):
         return {"result": f"test sent to {', '.join(done)}" if done else "CHANNEL_ID/FORMAT_CHANNELS 없음"}
     if event.get("setup_webhook"):
         return setup_webhook(event["setup_webhook"])
+    if event.get("setup_commands"):  # 명령어 메뉴만 다시 등록 (웹훅은 그대로)
+        return setup_commands()
     started = time.time()
     result = run_scan()
     print(result)
