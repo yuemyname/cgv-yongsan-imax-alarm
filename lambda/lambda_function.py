@@ -419,8 +419,8 @@ def build_jobs(targets, new, new_dates, firsts):
                 extra["reply_markup"] = {"inline_keyboard": [
                     [{"text": f"➕ {name} 알림 받기"[:60], "callback_data": f"am:{no}"[:64]}]
                     for no, name in sorted(add.items(), key=lambda x: x[1])[:8]]}
-        # 채널은 /cinema 안내 없이. 봇 대화방은 시간마다 회차 예매 링크
-        foot = {"footer": ""} if is_channel else {"show_links": True}
+        # 시간마다 회차 예매 링크 (봇 대화방, 채널 모두). 채널은 /cinema 안내 없이
+        foot = {"footer": "", "show_links": True} if is_channel else {"show_links": True}
         if fmt:
             foot["fmt"] = fmt
         if mine and my_dates:
@@ -1399,7 +1399,7 @@ def save_state(st):
 def build_alert(shows, firsts=(), footer="\n\n변경: /cinema (극장), /movies (영화)", fmt=None, show_links=False):
     """searchMovScnInfo 로 잡은 새 IMAX 회차 알림 (처음 열린 영화도 같은 형식).
     firsts 는 받는 사람 판단과 ➕ 버튼에만 쓰고 메시지에는 따로 표시하지 않음
-    show_links: 시간마다 그 회차가 강조된 예매 화면 링크 (봇 대화방용. 채널에는 안 씀)"""
+    show_links: 시간마다 그 회차가 강조된 예매 화면 링크"""
     budget = [SHOW_LINKS_MAX if show_links else 0]
 
     def time_label(site_no, s):
@@ -1430,7 +1430,7 @@ def build_alert(shows, firsts=(), footer="\n\n변경: /cinema (극장), /movies 
     kind = (f"{fmt} 예매 오픈!" if fmt else
             "IMAX 예매 오픈!" if all(is_imax(s) for _, s in shows) else "예매 오픈!")
     more = f"\n… 외 {len(lines) - 50}줄은 예매 페이지에서 확인" if len(lines) > 50 else ""
-    if show_links and footer:
+    if show_links:
         footer = "\n\n시간을 누르면 그 회차가 표시된 예매 화면이 열려요." + footer
     return (f"{ICON_OPEN} {kind} {names} 새 회차 {len(shows)}개\n"
             + "\n".join(lines[:50]) + more + footer)
