@@ -84,6 +84,18 @@ def book_url(site_no, ymd=None, mov=None):
     return f"{BOOKING_URL}?{urllib.parse.urlencode(q)}"
 
 
+MOVIE_BOOK_URL = "https://cgv.co.kr/cnm/movieBook/movie"
+SHOW_LINKS_MAX = 40  # 한 메시지에 회차 링크는 이만큼만 (나머지는 시간만)
+
+
+def show_url(site_no, s):
+    """영화별 예매 화면을 그 영화/극장/날짜로 열고 이 회차를 강조해서 보여 주는 주소
+    (movie?movNo=&siteNo=&scnYmd=&scnsNo=&scnSseq=). 좌석 화면은 주소로 바로 못 열어서 한 번 더 누르면 됨"""
+    q = {"movNo": mov_no(s), "siteNo": site_no, "scnYmd": s["scnYmd"],
+         "scnsNo": s.get("scnsNo", ""), "scnSseq": s.get("scnSseq", "")}
+    return f"{MOVIE_BOOK_URL}?{urllib.parse.urlencode(q)}"
+
+
 def link(url, label):
     return f'<a href="{html.escape(url, quote=True)}">{html.escape(label)}</a>'
 HEADERS = {
@@ -406,7 +418,8 @@ def build_jobs(targets, new, new_dates, firsts):
                 extra["reply_markup"] = {"inline_keyboard": [
                     [{"text": f"➕ {name} 알림 받기"[:60], "callback_data": f"am:{no}"[:64]}]
                     for no, name in sorted(add.items(), key=lambda x: x[1])[:8]]}
-        foot = {"footer": ""} if is_channel else {}  # 채널은 /cinema 안내 없이
+        # 채널은 /cinema 안내 없이. 봇 대화방은 시간마다 회차 예매 링크
+        foot = {"footer": ""} if is_channel else {"show_links": True}
         if fmt:
             foot["fmt"] = fmt
         if mine and my_dates:
@@ -1382,9 +1395,19 @@ def save_state(st):
     })
 
 
-def build_alert(shows, firsts=(), footer="\n\n변경: /cinema (극장), /movies (영화)", fmt=None):
+def build_alert(shows, firsts=(), footer="\n\n변경: /cinema (극장), /movies (영화)", fmt=None, show_links=False):
     """searchMovScnInfo 로 잡은 새 IMAX 회차 알림 (처음 열린 영화도 같은 형식).
-    firsts 는 받는 사람 판단과 ➕ 버튼에만 쓰고 메시지에는 따로 표시하지 않음"""
+    firsts 는 받는 사람 판단과 ➕ 버튼에만 쓰고 메시지에는 따로 표시하지 않음
+    show_links: 시간마다 그 회차가 강조된 예매 화면 링크 (봇 대화방용. 채널에는 안 씀)"""
+    budget = [SHOW_LINKS_MAX if show_links else 0]
+
+    def time_label(site_no, s):
+        t = fmt_time(s.get("scnsrtTm"))
+        if budget[0] > 0:
+            budget[0] -= 1
+            return link(show_url(site_no, s), t)
+        return html.escape(t)
+
     grouped = {}
     for site_no, s in sorted(shows, key=lambda x: (list(SEOUL_IMAX).index(x[0]), x[1]["scnYmd"],
                                                    str(x[1].get("scnsrtTm")))):
@@ -1393,7 +1416,7 @@ def build_alert(shows, firsts=(), footer="\n\n변경: /cinema (극장), /movies 
         else:
             name = mov_name(s) if is_imax(s) else f"{mov_name(s)} [{hall_label(s)}]"
         grouped.setdefault(site_no, {}).setdefault(s["scnYmd"], {}).setdefault(
-            (name, mov_no(s)), []).append(fmt_time(s.get("scnsrtTm")))
+            (name, mov_no(s)), []).append(time_label(site_no, s))
     lines = []
     for site_no, by_day in grouped.items():
         lines.append(f"[{html.escape(SEOUL_IMAX[site_no])}]")
@@ -1401,11 +1424,13 @@ def build_alert(shows, firsts=(), footer="\n\n변경: /cinema (극장), /movies 
             for (mv, mov), times in movies.items():
                 # 날짜+영화를 누르면 그 극장/날짜/영화로 예매 페이지가 바로 열림
                 lines.append(f"• {link(book_url(site_no, ymd, mov), f'{fmt_date(ymd)} {mv}')}: "
-                             f"{html.escape(', '.join(times))}")
+                             f"{', '.join(times)}")
     names = html.escape(", ".join(SEOUL_IMAX[n] for n in grouped))
     kind = (f"{fmt} 예매 오픈!" if fmt else
             "IMAX 예매 오픈!" if all(is_imax(s) for _, s in shows) else "예매 오픈!")
     more = f"\n… 외 {len(lines) - 50}줄은 예매 페이지에서 확인" if len(lines) > 50 else ""
+    if show_links and footer:
+        footer = "\n\n시간을 누르면 그 회차가 표시된 예매 화면이 열려요." + footer
     return (f"{ICON_OPEN} {kind} {names} 새 회차 {len(shows)}개\n"
             + "\n".join(lines[:50]) + more + footer)
 
@@ -1784,7 +1809,7 @@ def lambda_handler(event, context):
                             "scnsNm": "IMAX관", "movkndDsplNm": "IMAX LASER 2D",
                             "movNm": "듄-파트 3 (테스트)", "movNo": "30001790"})]
         text = (build_date_alert({"0074": {"20261216": True}}, footer=False) + "\n\n"
-                + build_alert(sample))
+                + build_alert(sample, show_links=True))
         send(os.environ["TELEGRAM_CHAT_ID"], f"{ICON_TEST} 예시 알림 (링크 확인용)\n\n" + text, parse_mode="HTML")
         return {"result": "test alert sent"}
     if event.get("test_channel"):  # 채널 전송 확인용 (IMAX 채널 + 형식 채널)
