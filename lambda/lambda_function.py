@@ -90,8 +90,9 @@ SHOW_LINKS_MAX = 40  # 한 메시지에 회차 링크는 이만큼만 (나머지
 
 def show_url(site_no, s):
     """영화별 예매 화면을 그 영화/극장/날짜로 열고 이 회차를 강조해서 보여 주는 주소
-    (movie?movNo=&siteNo=&scnYmd=&scnsNo=&scnSseq=). 좌석 화면은 주소로 바로 못 열어서 한 번 더 누르면 됨"""
-    q = {"movNo": mov_no(s), "siteNo": site_no, "scnYmd": s["scnYmd"],
+    (movie?movNo=&siteNo=&siteNm=&scnYmd=&scnsNo=&scnSseq=). 좌석 화면은 주소로 바로 못 열어서 한 번 더 누르면 됨.
+    siteNm 이 없으면 자주 가는 극장이 없는 계정에서 극장이 선택되지 않음"""
+    q = {"movNo": mov_no(s), "siteNo": site_no, "siteNm": SEOUL_IMAX.get(site_no, ""), "scnYmd": s["scnYmd"],
          "scnsNo": s.get("scnsNo", ""), "scnSseq": s.get("scnSseq", "")}
     return f"{MOVIE_BOOK_URL}?{urllib.parse.urlencode(q)}"
 
