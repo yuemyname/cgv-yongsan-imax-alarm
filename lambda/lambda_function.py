@@ -1804,14 +1804,21 @@ def lambda_handler(event, context):
     if event.get("test_notify"):
         admin_notify(f"{ICON_TEST} CGV 알리미 테스트\n알림이 정상적으로 도착했어요.")
         return {"result": "test notify sent"}
-    if event.get("test_alert"):  # 링크 확인용 예시 알림 (관리자에게만)
-        sample = [("0013", {"scnYmd": "20261216", "scnsNo": "018", "scnSseq": "1", "scnsrtTm": "1000",
-                            "scnsNm": "IMAX관", "movkndDsplNm": "IMAX LASER 2D",
-                            "movNm": "듄-파트 3 (테스트)", "movNo": "30001790"})]
-        text = (build_date_alert({"0074": {"20261216": True}}, footer=False) + "\n\n"
-                + build_alert(sample, show_links=True))
-        send(os.environ["TELEGRAM_CHAT_ID"], f"{ICON_TEST} 예시 알림 (링크 확인용)\n\n" + text, parse_mode="HTML")
-        return {"result": "test alert sent"}
+    if event.get("test_alert"):  # 링크 확인용 예시 알림 (관리자에게만). 실제 열려 있는 IMAX 회차로 만듦
+        site = str(event.get("site") or "0013")
+        today = now_kst().strftime("%Y%m%d")
+        ymd = str(event.get("ymd") or "")
+        if not ymd:
+            ymds = sorted(d for d in load_state()["imax_dates"].get(site, set()) if d > today)
+            ymd = ymds[0] if ymds else today
+        shows = [s for s in get_json("searchMovScnInfo", siteNo=site, scnYmd=ymd, rtctlScopCd="08")
+                 if is_imax(s)][:4]
+        if not shows:
+            return {"result": f"{SEOUL_IMAX.get(site, site)} {ymd} IMAX 회차 없음"}
+        text = build_alert([(site, s) for s in shows], show_links=True)
+        send(os.environ["TELEGRAM_CHAT_ID"], f"{ICON_TEST} 예시 알림 (실제 회차, 링크 확인용)\n\n" + text,
+             parse_mode="HTML")
+        return {"result": f"test alert sent: {ymd} " + ", ".join(fmt_time(s.get('scnsrtTm')) for s in shows)}
     if event.get("test_channel"):  # 채널 전송 확인용 (IMAX 채널 + 형식 채널)
         # true = 전체, "@a,@b" = 그 채널들만
         only = event["test_channel"]
